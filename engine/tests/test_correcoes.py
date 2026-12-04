@@ -308,3 +308,8 @@ def test_5x2_com_sobra_de_equipe_fecha_cinco_dias_por_semana():
             dias = sum(1 for k in range(7) if sched.shift_of(e.id, sem + timedelta(days=k)))
             assert dias == 5, (e.id, sem, dias)
     assert min(_por_dia(sched, emps, 14)) >= 3
+
+
+def test_sem_pessoas_nao_diz_otima():
+    sched = generate(START, 7, [], {}, [], PROFILE, daily_minimums=[DailyMinimum(3)])
+    assert sched.status == "sem solução" and "pessoa" in sched.status_reason

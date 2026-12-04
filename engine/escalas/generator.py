@@ -204,6 +204,12 @@ def generate(
     if allow_overtime:
         raise NotImplementedError("Hora extra no gerador fica para a próxima versão.")
 
+    if not employees:
+        vazia = Schedule(start, days)
+        vazia.status = STATUS_NONE
+        vazia.status_reason = "Cadastre pelo menos uma pessoa para gerar a escala."
+        return vazia
+
     shifts = dict(shifts or {})
     user_shifts = dict(shifts)
     daily_minimums = list(daily_minimums or [])
