@@ -38,6 +38,7 @@ class Employee:
     unavailable: frozenset[date] = frozenset()  # férias, afastamento
     requested_off: frozenset[date] = frozenset()  # folgas pedidas (preferência)
     custom_cycle: str | None = None  # ex.: "TTTFFTF" para pattern == "custom"
+    preferred_shift: str | None = None  # id do turno preferido; None = o gerador decide
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,20 @@ class Demand:
     shift_id: str
     role: str
     minimum: int
+    weekday: int | None = None
+    on: date | None = None
+
+
+@dataclass(frozen=True)
+class DailyMinimum:
+    """Pessoas mínimas trabalhando no dia, em qualquer turno.
+
+    `role` None = conta todos os cargos; `weekday` 0=segunda ... 6=domingo (None = todos os dias);
+    `on` sobrepõe uma data específica (para o mesmo `role`).
+    """
+
+    minimum: int
+    role: str | None = None
     weekday: int | None = None
     on: date | None = None
 

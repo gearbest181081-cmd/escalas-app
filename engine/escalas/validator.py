@@ -4,8 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .models import Demand, Employee, Schedule, Shift
+from .models import DailyMinimum, Demand, Employee, Schedule, Shift
 from .rules import LegalProfile
+from .staffing import daily_role_keys, required_daily, staffing_gap
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ def validate(
     shifts: dict[str, Shift],
     profile: LegalProfile,
     demands: list[Demand] | None = None,
+    daily_minimums: list[DailyMinimum] | None = None,
 ) -> list[Alert]:
     alerts: list[Alert] = []
     end = schedule.start + timedelta(days=schedule.days - 1)
@@ -88,4 +90,29 @@ def validate(
             if have < demand.minimum:
                 alerts.append(Alert("C01", "aviso", None, d,
                     f"Turno {demand.shift_id} de {d:%d/%m} tem {have} de {demand.minimum} {demand.role}.", "Configuração do cliente"))
+
+    # C04: mínimo de pessoas por dia (qualquer turno); C05: a equipe não basta
+    daily_minimums = list(daily_minimums or [])
+    for key in daily_role_keys(daily_minimums):
+        members = [e for e in employees if key is None or e.role == key]
+        who = "pessoa(s)" if key is None else key
+        for i in range(schedule.days):
+            d = schedule.start + timedelta(days=i)
+            need = required_daily(daily_minimums, key, d)
+            have = sum(1 for e in members if schedule.shift_of(e.id, d))
+            if have < need:
+                alerts.append(Alert("C04", "aviso", None, d,
+                    f"{d:%d/%m} tem {have} {who} trabalhando; o mínimo é {need}, faltam {need - have}.",
+                    "Configuração do cliente"))
+        # demanda semanal média: soma dos mínimos gerais de segunda a domingo (datas avulsas não entram)
+        monday = schedule.start - timedelta(days=schedule.start.weekday())
+        general = [m for m in daily_minimums if m.on is None]
+        weekly_need = sum(required_daily(general, key, monday + timedelta(days=k)) for k in range(7))
+        gap = staffing_gap(members, 0, profile, weekly_need=weekly_need)
+        if gap > 0:
+            alvo = "a equipe" if key is None else f"o cargo {key}"
+            alerts.append(Alert("C05", "aviso", None, None,
+                f"Para cumprir o mínimo de pessoas por dia dentro da lei, {alvo} precisa de mais {gap} "
+                f"pessoa(s) ({weekly_need} dias de trabalho por semana; a equipe atual cobre menos).",
+                "Configuração do cliente"))
     return alerts

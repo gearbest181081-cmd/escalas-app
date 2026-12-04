@@ -28,16 +28,33 @@ Estilos de escala (``patterns.py``):
 - semanal flexível (5x2): o solver escolhe os dias, com no máximo ``max_work_days_week`` por semana.
 
 Objetivo (pesos lexicográficos, nesta ordem):
+0. mínimo de pessoas por dia (``daily_minimums``, qualquer turno; ``role`` None = todos os cargos):
+   primeiro a falta total (pessoas-dia), depois a maior falta num único dia, para que, quando a
+   equipe não basta, o déficit fique espalhado (ex.: 6 pessoas 5x2 com mínimo 5 = dias de 4 e de 5,
+   nunca de 3). O solver reveza as folgas para cumprir o mínimo todo dia quando é possível;
+   quando não é, a lei continua dura e a falta aparece como C04/C05 no validador;
 1. falta de cobertura das ``Demand`` (por cargo + turno + dia; uma ``Demand`` com ``on`` sobrepõe as
    de ``weekday``/todos os dias para o mesmo cargo e turno). Se a cobertura for impossível dentro da
    lei, o gerador entrega a melhor escala possível sem relaxar a lei; a falta aparece como C01;
 2. folgas pedidas (``requested_off``) não atendidas (só para escalas flexíveis);
+2b. turno preferido (``Employee.preferred_shift``): dias trabalhados fora do turno preferido.
+   Preferência fora de ``allowed_shifts`` é ignorada; id que não existe em ``shifts`` gera ValueError;
 3. justiça: diferença (máx - mín) de domingos, noites e dias de fim de semana trabalhados entre
    pessoas do mesmo cargo;
+3b. equilíbrio de turnos diurnos (não noturnos): para quem não tem turno preferido, diferença entre
+   o turno mais e o menos usado pela pessoa no período; e, em cada dia, diferença entre o turno mais
+   e o menos ocupado (manhã/tarde equilibradas quando nada mais decide);
 4. preferir folgas em dias consecutivos e domingo como uma das folgas da semana.
+
+Limitação: sem ``Demand``/``DailyMinimum`` que exija, nada obriga a pessoa a trabalhar todos os dias
+do estilo (o gerador não cria dias de trabalho sem necessidade).
 
 Horas extras: esta versão NÃO cria hora extra (``Schedule.overtime_min`` sai vazio).
 ``allow_overtime=True`` fica para a próxima versão e hoje levanta ``NotImplementedError``.
+
+Com ``daily_minimums`` a resolução tem duas etapas determinísticas: a etapa 1 otimiza só a lei dos
+ciclos fixos e o mínimo diário (até metade do tempo); o resultado vira teto e dica para a etapa 2,
+que otimiza o objetivo completo no tempo restante.
 
 Determinismo: o solver roda com ``random_seed=seed``, um único fio de busca e limite de tempo
 determinístico (``max_deterministic_time = time_limit_s``; na prática perto de 1–1,5 s de relógio
@@ -53,9 +70,10 @@ from datetime import date, timedelta
 
 from ortools.sat.python import cp_model
 
-from .models import Demand, Employee, Schedule, Shift
+from .models import DailyMinimum, Demand, Employee, Schedule, Shift
 from .patterns import PATTERNS, cycle_for, works_on
 from .rules import LegalProfile, min_rest_days_in_month
+from .staffing import daily_role_keys, required_daily
 
 NIGHT_START, NIGHT_END = 22 * 60, 5 * 60  # horário noturno (CLT art. 73)
 
@@ -100,6 +118,7 @@ def generate(
     time_limit_s: float = 20,
     seed: int = 0,
     allow_overtime: bool = False,
+    daily_minimums: list[DailyMinimum] | None = None,
 ) -> Schedule:
     """Gera uma escala. Ver o docstring do módulo para regras, prioridades e limitações."""
     if allow_overtime:
@@ -107,6 +126,10 @@ def generate(
 
     dates = [start + timedelta(days=i) for i in range(days)]
     shift_ids = sorted(shifts)
+    daily_minimums = list(daily_minimums or [])
+    for emp in employees:
+        if emp.preferred_shift is not None and emp.preferred_shift not in shifts:
+            raise ValueError(f"Turno preferido {emp.preferred_shift!r} de {emp.name} não existe.")
     m = cp_model.CpModel()
 
     x: dict[tuple[int, int, str], cp_model.IntVar] = {}
@@ -223,6 +246,27 @@ def generate(
                 m.Add(sum(xv(ei, di, s) for ei in members) + short >= need)
                 shortfalls.append(short)
 
+    # (0) mínimo de pessoas por dia, qualquer turno
+    daily_short = []
+    daily_max = []
+    daily_bound = 0
+    for key in daily_role_keys(daily_minimums):
+        members = [ei for ei, e in enumerate(employees) if key is None or e.role == key]
+        needs = [required_daily(daily_minimums, key, d) for d in dates]
+        top = max(needs, default=0)
+        if top <= 0:
+            continue
+        worst = m.NewIntVar(0, top, "")
+        for di, need in enumerate(needs):
+            if need <= 0:
+                continue
+            short = m.NewIntVar(0, need, "")
+            m.Add(sum(work[ei, di] for ei in members) + short >= need)
+            m.Add(worst >= short)
+            daily_short.append(short)
+            daily_bound += need
+        daily_max.append((worst, top))
+
     # (2) folgas pedidas
     req_miss = []
     for ei, emp in enumerate(employees):
@@ -231,6 +275,19 @@ def generate(
         for di, d in enumerate(dates):
             if d in emp.requested_off and not isinstance(work[ei, di], int):
                 req_miss.append(work[ei, di])
+
+    # (2b) turno preferido
+    pref_miss = []
+    for ei, emp in enumerate(employees):
+        pref = emp.preferred_shift
+        if pref is None or pref not in allowed_of[ei]:
+            continue
+        for di in range(days):
+            if isinstance(work[ei, di], int):
+                continue
+            miss = m.NewBoolVar("")
+            m.Add(miss == work[ei, di] - x[ei, di, pref])
+            pref_miss.append(miss)
 
     # (3) justiça por cargo
     night_ids = [s for s in shift_ids if _is_night(shifts[s])]
@@ -274,24 +331,82 @@ def generate(
             if full and sundays and not isinstance(work[ei, sundays[0]], int):
                 comfort.append(work[ei, sundays[0]])
 
+    # (3b) equilíbrio de turnos diurnos: por pessoa sem preferência e por dia
+    balance = []
+    day_ids = [s for s in shift_ids if not _is_night(shifts[s])]
+
+    def _spread(exprs: list, bound: int) -> None:
+        hi = m.NewIntVar(0, bound, "")
+        lo = m.NewIntVar(0, bound, "")
+        for e in exprs:
+            m.Add(hi >= e)
+            m.Add(lo <= e)
+        spread = m.NewIntVar(0, bound, "")
+        m.Add(spread == hi - lo)
+        balance.append((spread, bound))
+
+    for ei, emp in enumerate(employees):
+        own = [s for s in day_ids if s in allowed_of[ei]]
+        if emp.preferred_shift is None and len(own) >= 2:
+            _spread([sum(xv(ei, di, s) for di in range(days)) for s in own], days)
+    used = [s for s in day_ids if any(s in allowed_of[ei] for ei in range(len(employees)))]
+    if len(used) >= 2:
+        for di in range(days):
+            counts = [sum(xv(ei, di, s) for ei in range(len(employees))) for s in used]
+            if all(isinstance(c, int) for c in counts):
+                continue
+            _spread(counts, len(employees))
+
     b4 = len(comfort)
-    w3 = b4 + 1
-    b3 = w3 * days * len(fair)
-    w2 = b3 + 1
-    b2 = w2 * len(req_miss) + b3
+    w35 = b4 + 1
+    b35 = w35 * sum(b for _, b in balance) + b4
+    w3 = b35 + 1
+    b3 = w3 * days * len(fair) + b35
+    w25 = b3 + 1
+    b25 = w25 * len(pref_miss) + b3
+    w2 = b25 + 1
+    b2 = w2 * len(req_miss) + b25
     w1 = b2 + 1
     b1 = w1 * sum(_required(demands, r, s, d) for r in roles for s in shift_ids for d in dates) + b2
-    w0 = b1 + 1
-    m.Minimize(
-        w0 * sum(hard_pen) + w1 * sum(shortfalls) + w2 * sum(req_miss) + w3 * sum(fair) + sum(comfort)
+    wm = b1 + 1  # maior falta diária
+    bm = wm * sum(top for _, top in daily_max) + b1
+    wd = bm + 1  # falta diária total
+    bd = wd * daily_bound + bm
+    w0 = bd + 1
+    full_objective = (
+        w0 * sum(hard_pen) + wd * sum(daily_short) + wm * sum(v for v, _ in daily_max)
+        + w1 * sum(shortfalls) + w2 * sum(req_miss) + w25 * sum(pref_miss)
+        + w3 * sum(fair) + w35 * sum(v for v, _ in balance) + sum(comfort)
     )
 
-    solver = cp_model.CpSolver()
-    p = solver.parameters
-    p.random_seed = seed
-    p.num_workers = 1  # busca de um fio: única forma de ser determinística com limite de tempo
-    p.max_deterministic_time = float(time_limit_s)
-    p.max_time_in_seconds = float(time_limit_s) * 3  # trava de segurança
+    def _solver(limit: float) -> cp_model.CpSolver:
+        solver = cp_model.CpSolver()
+        p = solver.parameters
+        p.random_seed = seed
+        p.num_workers = 1  # busca de um fio: única forma de ser determinística com limite de tempo
+        p.max_deterministic_time = float(limit)
+        p.max_time_in_seconds = float(limit) * 3  # trava de segurança
+        return solver
+
+    budget = float(time_limit_s)
+    if daily_short:
+        # Etapa 1: só a lei (ciclos fixos) e o mínimo diário. Com o objetivo inteiro de uma vez a
+        # busca se perde nos níveis de baixo e não acha o revezamento justo (ex.: 7 pessoas, mínimo
+        # 5, 4 semanas). O valor achado vira teto na etapa 2 e a solução vira dica (hint) completa.
+        km = sum(top for _, top in daily_max) + 1
+        kd = km * (sum(top for _, top in daily_max) + 1)
+        k0 = kd * (daily_bound + 1)
+        stage1 = k0 * sum(hard_pen) + kd * sum(daily_short) + km * sum(v for v, _ in daily_max)
+        m.Minimize(stage1)
+        solver1 = _solver(budget / 2)
+        status1 = solver1.Solve(m)
+        if status1 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            m.Add(stage1 <= int(round(solver1.ObjectiveValue())))
+            for v in list(x.values()) + [w for w in work.values() if not isinstance(w, int)]:
+                m.AddHint(v, solver1.Value(v))
+            budget = max(budget - solver1.ResponseProto().deterministic_time, budget / 2)
+    m.Minimize(full_objective)
+    solver = _solver(budget)
     status = solver.Solve(m)
 
     schedule = Schedule(start, days)
