@@ -1,0 +1,15 @@
+{
+  "_fonte": "EC 141/2026 (promulgada 16/10/2026), Portaria MTE 2.041/2026, Decreto 13.173/2026, CLT. Valores editaveis pelo cliente no perfil legal.",
+  "etapas": [
+    {"desde": "1988-10-05", "horas_semanais": 44, "folgas_semanais": 1, "divisor": 220},
+    {"desde": "2026-12-16", "horas_semanais": 42, "folgas_semanais": 2, "divisor": 210},
+    {"desde": "2027-12-16", "horas_semanais": 40, "folgas_semanais": 2, "divisor": 200}
+  ],
+  "comuns": {
+    "horas_diarias": 8,
+    "horas_extras_max_dia": 2,
+    "descanso_entre_jornadas_min": 660,
+    "max_dias_seguidos": 6,
+    "adicional_hora_extra": 0.5
+  }
+}
