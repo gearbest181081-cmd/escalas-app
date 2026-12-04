@@ -2,15 +2,34 @@
 
 Expediente flexível: com ``workdays`` (ou ``schedule.workdays``) a pessoa que tem ``WorkDay`` trabalha
 nesse expediente em todo dia com célula não vazia; horas, descanso entre jornadas (D04) e os alertas
-L01/L02/J02 usam a entrada, o almoço e a saída reais.
+L01/L02/L03/J02 usam a entrada, o almoço e a saída reais.
+
+Perfil legal: ``profile`` pode ser fixo ou uma função ``data -> perfil`` (ex.: ``legal_profile`` ou
+``legal_profile_timeline(...)``). Regras semanais (J01, D01) usam o perfil da segunda-feira da semana;
+regras do dia (D03, D04, J02) usam o perfil do dia; D02 soma as folgas semanais de cada dia do mês.
+
+Histórico (``history``): a escala do período anterior (os últimos ``HISTORY_DAYS`` dias antes do início
+são usados). Com ela, dias seguidos (D03), descanso entre jornadas (D04) e a semana que cruza o começo do
+período (J01, D01) são conferidos de verdade. Semanas parciais (começo ou fim do período) também são
+conferidas: o alerta sai só quando a falta é certa, contando os dias desconhecidos como folga.
+
+Turno apagado: célula com id de turno que não existe gera T01 (aviso); o dia conta como trabalhado, mas
+sem horário (fica fora das horas, do D04 e da jornada diária).
+
+Jornada e intervalo (CLT art. 58, 59 e 71): J02 = dia acima de ``daily_hours + overtime_max_per_day``
+(10 h), violação (no 12x36, depende de acordo, CLT art. 59-A); a jornada de 8h24 (42 h em 5 dias) não é
+alertada. L01 = almoço fora de 1 h–2 h em jornada acima de 6 h (abaixo de 30 min é violação); L03 = menos
+de 15 min de intervalo em jornada de mais de 4 h até 6 h. Turnos fixos com ``break_min`` 0 são tratados
+como "intervalo não informado" e não geram L01/L03.
 """
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, hhmm
-from .rules import LegalProfile
+from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, hhmm, past_days
+from .rules import LegalProfile, ProfileLike, profile_on, rest_days_needed_in_month, week_profile
 from .staffing import daily_role_keys, required_daily, staffing_gap
 
 
@@ -38,117 +57,198 @@ def _fmt(minutes: int) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}"
 
 
+def break_alerts(emp: Employee, work_min: int, break_min: int, day: date | None) -> list[Alert]:
+    """L01 (almoço em jornada acima de 6 h) e L03 (intervalo de 15 min entre 4 h e 6 h)."""
+    if work_min > 360 and not 60 <= break_min <= 120:
+        level = "violacao" if break_min < 30 else "depende_de_acordo"
+        return [Alert("L01", level, emp.id, day,
+            f"{emp.name} trabalha {_fmt(work_min)} por dia com {break_min} min de almoço; acima de 6 h "
+            "a lei pede de 1 h a 2 h. Menos de 1 h (mínimo de 30 min) só com norma coletiva; mais de 2 h só "
+            "com acordo escrito ou norma coletiva.",
+            "CLT art. 71 e art. 611-A, III")]
+    if 240 < work_min <= 360 and break_min < 15:
+        return [Alert("L03", "violacao", emp.id, day,
+            f"{emp.name} trabalha {_fmt(work_min)} por dia com {break_min} min de intervalo; entre 4 h e 6 h "
+            "a lei pede pelo menos 15 min.",
+            "CLT art. 71, § 1º")]
+    return []
+
+
+def _j02(emp: Employee, work_min: int, profile: LegalProfile, day: date | None) -> list[Alert]:
+    """Dia acima do teto diário (jornada normal + horas extras = 10 h). 8h24 com 42 h/semana não alerta."""
+    limit = int(round((profile.daily_hours + profile.overtime_max_per_day) * 60))
+    if work_min <= limit:
+        return []
+    if emp.pattern == "12x36":
+        return [Alert("J02", "depende_de_acordo", emp.id, day,
+            f"{emp.name} trabalha {_fmt(work_min)} no dia, acima de {_fmt(limit)}. Na escala 12x36 isso vale "
+            "com acordo individual escrito, convenção ou acordo coletivo.",
+            "CLT art. 59-A")]
+    return [Alert("J02", "violacao", emp.id, day,
+        f"{emp.name} trabalha {_fmt(work_min)} no dia; o máximo é {_fmt(limit)} "
+        f"({profile.daily_hours:g} h + {profile.overtime_max_per_day:g} h extras).",
+        "CLT art. 58 e 59")]
+
+
 def workday_alerts(emp: Employee, wd: WorkDay, profile: LegalProfile, day: date | None = None) -> list[Alert]:
-    """Alertas do expediente em si (L01, L02, J02), independentes dos dias da escala."""
+    """Alertas do expediente em si (L01, L02, L03, J02), independentes dos dias da escala."""
     alerts = []
     problems = wd.validate()
     if problems:
         alerts.append(Alert("L02", "violacao", emp.id, day,
             f"O almoço de {emp.name} não cabe no expediente: " + "; ".join(problems) + ".",
             "CLT art. 71"))
-    if wd.work_min > 360 and not 60 <= wd.lunch_min <= 120:
-        alerts.append(Alert("L01", "depende_de_acordo", emp.id, day,
-            f"{emp.name} trabalha {_fmt(wd.work_min)} por dia com {wd.lunch_min} min de almoço; acima de 6 h "
-            "a lei pede de 1 h a 2 h. Menos de 1 h (mínimo de 30 min) só com norma coletiva; mais de 2 h só "
-            "com acordo escrito ou norma coletiva.",
-            "CLT art. 71 e art. 611-A, III"))
+    alerts.extend(break_alerts(emp, wd.work_min, wd.lunch_min, day))
     alerts.extend(_j02(emp, wd.work_min, profile, day))
     return alerts
-
-
-def _j02(emp: Employee, work_min: int, profile: LegalProfile, day: date | None) -> list[Alert]:
-    # jornada de 5 dias na carga semanal vigente (42 h = 8h24) é permitida: não alerta
-    limit = max(int(round(profile.daily_hours * 60)), int(round(profile.weekly_hours * 60 / 5)))
-    if work_min <= limit or profile.collective_agreement:
-        return []
-    return [Alert("J02", "depende_de_acordo", emp.id, day,
-        f"{emp.name} trabalha {_fmt(work_min)} por dia, acima de {_fmt(limit)}. Isso só vale com norma coletiva "
-        "(acordo ou convenção de compensação) ou, até 15/12/2027, pela decisão provisória do STF nas "
-        "ADIs 8.041 e 8.042.",
-        "CLT art. 58 e 59; STF ADIs 8.041 e 8.042")]
 
 
 def validate(
     schedule: Schedule,
     employees: list[Employee],
     shifts: dict[str, Shift] | None,
-    profile: LegalProfile,
+    profile: ProfileLike,
     demands: list[Demand] | None = None,
     daily_minimums: list[DailyMinimum] | None = None,
     workdays: dict[str, WorkDay] | None = None,
+    history: Schedule | None = None,
 ) -> list[Alert]:
     alerts: list[Alert] = []
-    end = schedule.start + timedelta(days=schedule.days - 1)
-    in_range = lambda d: schedule.start <= d <= end  # noqa: E731
+    start = schedule.start
+    end = start + timedelta(days=schedule.days - 1)
+    in_range = lambda d: start <= d <= end  # noqa: E731
+    period = [start + timedelta(days=i) for i in range(schedule.days)]
     shifts = shifts or {}
     workdays = {**schedule.workdays, **(workdays or {})}
     wd_shift = {eid: Shift.from_workday(wd) for eid, wd in workdays.items()}
-
-    def shift_on(emp: Employee, d: date) -> Shift | None:
-        cell = schedule.shift_of(emp.id, d)
-        if not cell:
-            return None
-        if emp.id in wd_shift:
-            return wd_shift[emp.id]
-        return shifts[cell]
+    prof = lambda d: profile_on(profile, d)  # noqa: E731
+    wprof = lambda d: week_profile(profile, d)  # noqa: E731
 
     for emp in employees:
-        days_worked = [d for i in range(schedule.days)
-                       if shift_on(emp, d := schedule.start + timedelta(days=i))]
+        past = past_days(history, emp.id, start, shifts)
+
+        def worked(d: date) -> bool:
+            if d < start:
+                return d in past and past[d] is not None
+            return bool(schedule.shift_of(emp.id, d))
+
+        def shift_on(d: date) -> Shift | None:
+            """Turno do dia (None = folga ou turno desconhecido)."""
+            if d < start:
+                s = past.get(d)
+                return s if isinstance(s, Shift) else None
+            cell = schedule.shift_of(emp.id, d)
+            if not cell:
+                return None
+            if emp.id in wd_shift:
+                return wd_shift[emp.id]
+            return shifts.get(cell)
+
+        days_worked = [d for d in period if worked(d)]
         first = days_worked[0] if days_worked else None
-        # L01, L02, J02: expediente flexível (uma vez por pessoa, no primeiro dia trabalhado)
+        # T01: turno que não existe mais
+        missing = {}
+        if emp.id not in wd_shift:
+            for d in days_worked:
+                cell = schedule.shift_of(emp.id, d)
+                if cell not in shifts and cell not in missing:
+                    missing[cell] = d
+        for cell, d in missing.items():
+            alerts.append(Alert("T01", "aviso", emp.id, d,
+                f"{emp.name} está escalado no turno {cell!r}, que não existe mais (apagado ou renomeado) a "
+                f"partir de {d:%d/%m}. Escolha outro turno; até lá esses dias ficam sem horário nas contas.",
+                "Configuração do cliente"))
+        # L01, L02, L03, J02: expediente flexível (uma vez por pessoa, no primeiro dia trabalhado)
         if emp.id in workdays:
-            alerts.extend(workday_alerts(emp, workdays[emp.id], profile, first))
-        else:  # J02 com turnos fixos: uma vez por turno usado
+            alerts.extend(workday_alerts(emp, workdays[emp.id], prof(first or start), first))
+            seen_ot = set()
+            for d in days_worked:  # hora extra lançada na escala
+                ot = schedule.overtime_min.get((emp.id, d), 0)
+                if ot and ot not in seen_ot:
+                    seen_ot.add(ot)
+                    alerts.extend(_j02(emp, workdays[emp.id].work_min + ot, prof(d), d))
+        else:  # turnos fixos: uma vez por turno usado (e por valor de hora extra)
             seen = set()
             for d in days_worked:
                 cell = schedule.shift_of(emp.id, d)
-                if cell not in seen:
-                    seen.add(cell)
-                    alerts.extend(_j02(emp, shifts[cell].worked_min, profile, d))
-        # J01 e D01: por semana completa dentro da escala
+                sh = shifts.get(cell)
+                if sh is None:
+                    continue
+                ot = schedule.overtime_min.get((emp.id, d), 0)
+                if (cell, ot) in seen:
+                    continue
+                if not any(c == cell for c, _ in seen) and sh.break_min > 0:
+                    alerts.extend(break_alerts(emp, sh.worked_min, sh.break_min, d))
+                seen.add((cell, ot))
+                alerts.extend(_j02(emp, sh.worked_min + ot, prof(d), d))
+        # J01 e D01: por semana (parciais também, somando o período anterior; o resto conta como folga)
         for week in _weeks(schedule):
-            if not all(in_range(d) for d in week):
-                continue
-            minutes = sum(sh.worked_min for d in week if (sh := shift_on(emp, d)))
+            wp = wprof(week[0])
+            known = [d for d in week if in_range(d) or d in past]
+            unknown = 7 - len(known)
+            minutes = sum(sh.worked_min for d in known if (sh := shift_on(d)))
             hours = minutes / 60
-            rests = sum(1 for d in week if shift_on(emp, d) is None)
-            if hours > profile.weekly_hours + 1e-9:
-                alerts.append(Alert("J01", "violacao", emp.id, week[0],
-                    f"{emp.name} tem {hours:g} h na semana; o limite é {profile.weekly_hours:g} h.", "EC 141"))
-            if rests < profile.weekly_rest_days and not profile.collective_agreement:
-                alerts.append(Alert("D01", "violacao", emp.id, week[0],
-                    f"{emp.name} tem {rests} folga(s) na semana; a lei pede {profile.weekly_rest_days}.", "EC 141"))
-        # D03: dias seguidos
+            rests = sum(1 for d in known if not worked(d))
+            day0 = max(week[0], start)
+            partial = " (somando os dias conhecidos desta semana fora da escala)" if unknown or week[0] < start else ""
+            if hours > wp.weekly_hours + 1e-9:
+                alerts.append(Alert("J01", "violacao", emp.id, day0,
+                    f"{emp.name} tem {hours:g} h na semana de {week[0]:%d/%m}{partial}; o limite é "
+                    f"{wp.weekly_hours:g} h.", "EC 141"))
+            if rests + unknown < wp.weekly_rest_days and not wp.collective_agreement:
+                alerts.append(Alert("D01", "violacao", emp.id, day0,
+                    f"{emp.name} tem {rests} folga(s) na semana de {week[0]:%d/%m}{partial}; a lei pede "
+                    f"{wp.weekly_rest_days}.", "EC 141"))
+        # D02: folgas no mês com norma coletiva (folga semanal vira média mensal)
+        month_starts = sorted({date(d.year, d.month, 1) for d in period})
+        for m0 in month_starts:
+            if not prof(max(m0, start)).collective_agreement:
+                continue
+            n = monthrange(m0.year, m0.month)[1]
+            month = [m0 + timedelta(days=i) for i in range(n)]
+            known = [d for d in month if in_range(d) or d in past]
+            rests = sum(1 for d in known if not worked(d))
+            unknown = n - len(known)
+            need = rest_days_needed_in_month(profile, m0.year, m0.month)
+            if rests + unknown < need:
+                extra = f" (com {unknown} dia(s) do mês fora da escala contados como folga)" if unknown else ""
+                alerts.append(Alert("D02", "violacao", emp.id, max(m0, start),
+                    f"{emp.name} tem {rests} folga(s) em {m0:%m/%Y}{extra}; com norma coletiva o mínimo do "
+                    f"mês é {need}.", "Portaria MTE 2.041/2026, art. 4º"))
+        # D03: dias seguidos (contando o fim do período anterior)
         run = 0
-        for i in range(schedule.days):
-            d = schedule.start + timedelta(days=i)
-            run = run + 1 if schedule.shift_of(emp.id, d) else 0
-            if run > profile.max_consecutive_days:
+        k = 1
+        while worked(start - timedelta(days=k)):
+            run += 1
+            k += 1
+        for d in period:
+            run = run + 1 if worked(d) else 0
+            mx = prof(d).max_consecutive_days
+            if run > mx:
                 alerts.append(Alert("D03", "violacao", emp.id, d,
-                    f"{emp.name} trabalha mais de {profile.max_consecutive_days} dias seguidos.", "EC 141; CLT art. 67"))
+                    f"{emp.name} trabalha mais de {mx} dias seguidos (chega a {run} em {d:%d/%m}).",
+                    "EC 141; CLT art. 67"))
                 break
-        # D04: descanso entre jornadas
-        for i in range(schedule.days - 1):
-            d1, d2 = schedule.start + timedelta(days=i), schedule.start + timedelta(days=i + 1)
-            s1, s2 = shift_on(emp, d1), shift_on(emp, d2)
+        # D04: descanso entre jornadas (inclui a virada do período anterior)
+        for d2 in period:
+            d1 = d2 - timedelta(days=1)
+            s1, s2 = shift_on(d1), shift_on(d2)
             if s1 and s2:
                 end1 = s1.start + s1.duration_min  # saída real (pode passar da meia-noite)
                 gap = 1440 + s2.start - end1
-                if gap < profile.rest_between_shifts_min:
+                rest = prof(d2).rest_between_shifts_min
+                if gap < rest:
                     alerts.append(Alert("D04", "violacao", emp.id, d2,
                         f"{emp.name} descansa só {_fmt(gap)} entre a saída de {d1:%d/%m} ({hhmm(end1 % 1440)}) e "
-                        f"a entrada de {d2:%d/%m} ({hhmm(s2.start)}); o mínimo é "
-                        f"{_fmt(profile.rest_between_shifts_min)}.", "CLT art. 66"))
+                        f"a entrada de {d2:%d/%m} ({hhmm(s2.start)}); o mínimo é {_fmt(rest)}.", "CLT art. 66"))
         # C02: escalado quando indisponível
         for d in emp.unavailable:
-            if in_range(d) and shift_on(emp, d):
+            if in_range(d) and worked(d):
                 alerts.append(Alert("C02", "aviso", emp.id, d, f"{emp.name} está escalado em dia de férias ou afastamento.", "Configuração do cliente"))
 
     # C01: cobertura mínima
     for demand in demands or []:
-        for i in range(schedule.days):
-            d = schedule.start + timedelta(days=i)
+        for d in period:
             if demand.on is not None and demand.on != d:
                 continue
             if demand.on is None and demand.weekday is not None and demand.weekday != d.weekday():
@@ -163,19 +263,18 @@ def validate(
     for key in daily_role_keys(daily_minimums):
         members = [e for e in employees if key is None or e.role == key]
         who = "pessoa(s)" if key is None else key
-        for i in range(schedule.days):
-            d = schedule.start + timedelta(days=i)
+        for d in period:
             need = required_daily(daily_minimums, key, d)
-            have = sum(1 for e in members if shift_on(e, d))
+            have = sum(1 for e in members if schedule.shift_of(e.id, d))
             if have < need:
                 alerts.append(Alert("C04", "aviso", None, d,
                     f"{d:%d/%m} tem {have} {who} trabalhando; o mínimo é {need}, faltam {need - have}.",
                     "Configuração do cliente"))
         # demanda semanal média: soma dos mínimos gerais de segunda a domingo (datas avulsas não entram)
-        monday = schedule.start - timedelta(days=schedule.start.weekday())
+        monday = start - timedelta(days=start.weekday())
         general = [m for m in daily_minimums if m.on is None]
         weekly_need = sum(required_daily(general, key, monday + timedelta(days=k)) for k in range(7))
-        gap = staffing_gap(members, 0, profile, weekly_need=weekly_need)
+        gap = staffing_gap(members, 0, wprof(end), weekly_need=weekly_need)
         if gap > 0:
             alvo = "a equipe" if key is None else f"o cargo {key}"
             alerts.append(Alert("C05", "aviso", None, None,

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 
 @dataclass(frozen=True)
@@ -172,6 +172,40 @@ class Schedule:
     # expediente de quem trabalha com expediente flexível; nas células dessas pessoas o valor é
     # ``workday_shift_id(employee_id)`` (ou qualquer valor não vazio = trabalha nesse expediente)
     workdays: dict[str, WorkDay] = field(default_factory=dict)
+    # resultado do gerador, para a tela: "ótima" | "boa" | "parcial" | "sem solução" ("" = escala manual)
+    status: str = ""
+    status_reason: str = ""
 
     def shift_of(self, employee_id: str, day: date) -> str | None:
         return self.cells.get((employee_id, day))
+
+
+HISTORY_DAYS = 14  # quantos dias do período anterior são olhados
+
+
+def past_days(history: Schedule | None, employee_id: str, start: date, shifts: dict[str, Shift] | None,
+              lookback: int = HISTORY_DAYS) -> dict[date, Shift | bool | None]:
+    """O que a pessoa fez nos ``lookback`` dias antes de ``start``, segundo a escala anterior ``history``.
+
+    Valores: ``None`` = folga; ``Shift`` = trabalhou nesse turno (expediente de ``history.workdays`` ou
+    turno de ``shifts``); ``True`` = trabalhou num turno que não existe mais (horário desconhecido).
+    Dias fora de ``history`` ficam de fora do dicionário (desconhecidos).
+    """
+    out: dict[date, Shift | bool | None] = {}
+    if history is None:
+        return out
+    shifts = shifts or {}
+    h_end = history.start + timedelta(days=history.days)
+    wd = history.workdays.get(employee_id)
+    for k in range(1, lookback + 1):
+        d = start - timedelta(days=k)
+        if not history.start <= d < h_end:
+            continue
+        cell = history.shift_of(employee_id, d)
+        if not cell:
+            out[d] = None
+        elif wd is not None:
+            out[d] = Shift.from_workday(wd)
+        else:
+            out[d] = shifts.get(cell, True)
+    return out

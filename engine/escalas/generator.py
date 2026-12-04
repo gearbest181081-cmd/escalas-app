@@ -4,18 +4,30 @@ Uso::
 
     schedule = generate(start, days, employees, shifts, demands, profile, time_limit_s=20, seed=0)
 
+Perfil legal: ``profile`` pode ser fixo (``LegalProfile``) ou uma função ``data -> perfil`` (ex.:
+``legal_profile`` ou ``legal_profile_timeline(collective_agreement=True)``), para escalas que cruzam a
+troca de 16/12/2026 (44 h/1 folga -> 42 h/2 folgas) ou 16/12/2027 (40 h). Regras semanais usam o perfil da
+segunda-feira da semana; descanso entre jornadas e dias seguidos usam o perfil de cada dia.
+
+Histórico (``history``): a escala do período anterior. Os últimos ``HISTORY_DAYS`` dias antes de
+``start`` entram nas contas de dias seguidos, descanso entre jornadas (último turno -> primeiro turno do
+período) e horas/folgas da semana que cruza o início do período; com norma coletiva, as folgas do mês já
+tiradas também contam. Turno do histórico que não existe em ``shifts`` conta como dia trabalhado sem
+horário.
+
 Regras duras (nunca violadas para quem tem escala semanal flexível, como 5x2):
 - no máximo 1 turno por pessoa por dia;
 - só turnos de ``allowed_shifts`` (vazio = qualquer) e nada nos dias de ``unavailable``;
-- descanso mínimo entre jornadas (``profile.rest_between_shifts_min``), contando turnos que
-  cruzam a meia-noite;
-- no máximo ``profile.max_consecutive_days`` dias de trabalho seguidos dentro do período;
-- em cada semana completa (segunda a domingo) dentro do período: horas <= ``profile.weekly_hours``
-  e folgas >= ``profile.weekly_rest_days``. Com ``profile.collective_agreement`` a folga semanal
-  vira média mensal: em cada mês civil coberto pelo período, folgas >= ``min_rest_days_in_month``
-  proporcional ao trecho do mês (o limite de dias seguidos continua valendo);
-- nas semanas parciais (começo/fim do período) vale só o teto de dias do estilo (ex.: 5 no 5x2)
-  e o teto de horas, porque os dias fora do período são desconhecidos.
+- descanso mínimo entre jornadas (``rest_between_shifts_min``), contando turnos que cruzam a
+  meia-noite e o último turno do histórico;
+- no máximo ``max_consecutive_days`` dias de trabalho seguidos, contando o fim do histórico;
+- em cada semana (segunda a domingo): horas <= ``weekly_hours`` (somando os dias do histórico) e
+  folgas >= ``weekly_rest_days``. Em semanas parciais, os dias que não são conhecidos (fora do período e
+  do histórico) contam como folga, então a regra só exige o que é certo. Com ``collective_agreement`` a
+  folga semanal vira média mensal: em cada mês civil coberto pelo período, folgas >=
+  ``rest_days_needed_in_month`` proporcional ao trecho conhecido do mês (o limite de dias seguidos
+  continua valendo);
+- teto de dias do estilo por semana (ex.: 5 no 5x2), descontando os dias trabalhados no histórico.
 
 Estilos de escala (``patterns.py``):
 - ciclo fixo (6x2, 12x36, personalizado): os dias de trabalho e folga seguem o ciclo com
@@ -65,9 +77,17 @@ Sem expediente flexível, o modelo é exatamente o de antes (mesmas variáveis, 
 Horas extras: esta versão NÃO cria hora extra (``Schedule.overtime_min`` sai vazio).
 ``allow_overtime=True`` fica para a próxima versão e hoje levanta ``NotImplementedError``.
 
-Com ``daily_minimums`` a resolução tem duas etapas determinísticas: a etapa 1 otimiza só a lei dos
-ciclos fixos e o mínimo diário (até metade do tempo); o resultado vira teto e dica para a etapa 2,
-que otimiza o objetivo completo no tempo restante.
+Etapas e status: com ``daily_minimums`` a etapa 1 otimiza só a lei dos ciclos fixos e o mínimo diário
+(até metade do tempo); o resultado vira teto e dica para a etapa 2, que otimiza o objetivo completo no
+tempo restante. Se a soma ponderada dos níveis passar de ``SAFE_OBJECTIVE_BOUND`` (2^53; lojas grandes),
+os níveis são quebrados em mais etapas (cada uma fixa o valor achado e passa para a seguinte), em vez de
+pesos que estouram o inteiro do CP-SAT. Se uma etapa não achar solução no tempo, fica a solução da etapa
+anterior; se nenhuma achar, há uma última tentativa só com lei, mínimo diário e cobertura. A escala nunca
+sai vazia por falta de tempo enquanto alguma etapa tiver achado solução.
+``Schedule.status`` diz o resultado: "ótima" (todas as etapas provaram o ótimo), "boa" (completa e dentro
+das regras, sem prova de ótimo), "parcial" (usada a solução de uma etapa anterior: lei e mínimo diário
+tratados, ajustes finos não) ou "sem solução" (nada achado; só os ciclos fixos são preenchidos), e
+``Schedule.status_reason`` explica em português, incluindo faltas de mínimo diário/cobertura.
 
 Determinismo: o solver roda com ``random_seed=seed``, um único fio de busca e limite de tempo
 determinístico (``max_deterministic_time = time_limit_s``; na prática perto de 1–1,5 s de relógio
@@ -85,9 +105,9 @@ from ortools.sat.python import cp_model
 
 from dataclasses import replace
 
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, workday_shift_id
+from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, past_days, workday_shift_id
 from .patterns import PATTERNS, cycle_for, works_on
-from .rules import LegalProfile, min_rest_days_in_month
+from .rules import LegalProfile, ProfileLike, profile_on, rest_days_needed_in_month
 from .staffing import daily_role_keys, required_daily
 
 NIGHT_START, NIGHT_END = 22 * 60, 5 * 60  # horário noturno (CLT art. 73)
@@ -123,13 +143,54 @@ def _required(demands: list[Demand], role: str, shift_id: str, day: date) -> int
     return max(general, default=0)
 
 
+SAFE_OBJECTIVE_BOUND = 2 ** 53  # teto do objetivo ponderado: cabe em int64 e é exato em double
+
+STATUS_OPTIMAL, STATUS_GOOD, STATUS_PARTIAL, STATUS_NONE = "ótima", "boa", "parcial", "sem solução"
+
+
+def _new_solver(limit: float, seed: int) -> cp_model.CpSolver:
+    solver = cp_model.CpSolver()
+    p = solver.parameters
+    p.random_seed = seed
+    p.num_workers = 1  # busca de um fio: única forma de ser determinística com limite de tempo
+    p.max_deterministic_time = float(limit)
+    p.max_time_in_seconds = float(limit) * 3  # trava de segurança
+    return solver
+
+
+def _weighted(levels: list[tuple[str, list, int]]) -> tuple[object, int]:
+    """Soma lexicográfica dos níveis (do mais importante para o menos): peso de cada nível = cota
+    máxima de todos os níveis abaixo + 1. Devolve (expressão, cota máxima da expressão)."""
+    expr, bound, weight = 0, 0, 1
+    for _name, terms, b in reversed(levels):
+        expr = expr + weight * sum(terms) if terms else expr
+        bound = weight * b + bound
+        weight = bound + 1
+    return expr, bound
+
+
+def _partition(levels: list[tuple[str, list, int]]) -> list[list[tuple[str, list, int]]]:
+    """Agrupa níveis vizinhos enquanto o objetivo ponderado couber em ``SAFE_OBJECTIVE_BOUND``; cada grupo
+    vira uma etapa (resolve, fixa o valor como teto, passa para o próximo grupo)."""
+    groups: list[list] = []
+    cur: list = []
+    for lv in levels:
+        if cur and _weighted(cur + [lv])[1] > SAFE_OBJECTIVE_BOUND:
+            groups.append(cur)
+            cur = []
+        cur.append(lv)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
 def generate(
     start: date,
     days: int,
     employees: list[Employee],
     shifts: dict[str, Shift],
     demands: list[Demand],
-    profile: LegalProfile,
+    profile: ProfileLike,
     time_limit_s: float = 20,
     seed: int = 0,
     allow_overtime: bool = False,
@@ -137,23 +198,34 @@ def generate(
     workdays: dict[str, WorkDay] | None = None,
     weekly_hours: float | None = None,
     workday_options: dict | None = None,
+    history: Schedule | None = None,
 ) -> Schedule:
     """Gera uma escala. Ver o docstring do módulo para regras, prioridades e limitações."""
     if allow_overtime:
         raise NotImplementedError("Hora extra no gerador fica para a próxima versão.")
 
     shifts = dict(shifts or {})
+    user_shifts = dict(shifts)
     daily_minimums = list(daily_minimums or [])
-    if weekly_hours is not None:
-        profile = replace(profile, weekly_hours=weekly_hours)
+    dates = [start + timedelta(days=i) for i in range(days)]
+
+    def prof(d: date) -> LegalProfile:
+        p = profile_on(profile, d)
+        return replace(p, weekly_hours=weekly_hours) if weekly_hours is not None else p
+
+    def wprof(d: date) -> LegalProfile:  # regras semanais: perfil da segunda-feira da semana
+        return prof(d - timedelta(days=d.weekday()))
+
     if workdays is None:
         flex = employees if not shifts else [e for e in employees if e.has_workday_fields]
         if flex:
             from .workday import resolve_workdays
 
+            # o expediente é o mesmo em todos os dias: usa o perfil mais restrito do período
+            wd_profile = min((prof(d) for d in dates), key=lambda p: p.weekly_hours) if dates else prof(start)
             opts = {"daily_minimums": daily_minimums, "seed": seed,
                     "time_limit_s": min(5.0, max(0.2, float(time_limit_s) / 4)), **(workday_options or {})}
-            workdays = resolve_workdays(flex, profile, **opts)
+            workdays = resolve_workdays(flex, wd_profile, **opts)
     workdays = {k: v for k, v in (workdays or {}).items() if any(e.id == k for e in employees)}
     synthetic: set[str] = set()
     if workdays:
@@ -170,7 +242,6 @@ def generate(
             adapted.append(replace(emp, allowed_shifts=(sid,), preferred_shift=None))
         employees = adapted
 
-    dates = [start + timedelta(days=i) for i in range(days)]
     shift_ids = sorted(shifts)
     for emp in employees:
         if emp.preferred_shift is not None and emp.preferred_shift not in shifts:
@@ -181,12 +252,14 @@ def generate(
     work: dict[tuple[int, int], object] = {}  # IntVar ou 0
     fixed: dict[int, bool] = {}
     allowed_of: dict[int, list[str]] = {}
+    past: dict[int, dict[date, Shift | bool | None]] = {}
 
     for ei, emp in enumerate(employees):
         cycle = cycle_for(emp.pattern, emp.custom_cycle)
         fixed[ei] = cycle is not None
         allowed = [s for s in shift_ids if not emp.allowed_shifts or s in emp.allowed_shifts]
         allowed_of[ei] = allowed
+        past[ei] = past_days(history, emp.id, start, user_shifts)
         for di, d in enumerate(dates):
             if d in emp.unavailable or not allowed:
                 work[ei, di] = 0
@@ -205,79 +278,120 @@ def generate(
     def xv(ei: int, di: int, s: str):
         return x.get((ei, di, s), 0)
 
-    # semanas (segunda a domingo) que intersectam o período, como listas de índices de dias
-    weeks: list[tuple[list[int], bool]] = []
+    # semanas (segunda a domingo) que intersectam o período: (índices dentro do período, completa?, segunda)
+    weeks: list[tuple[list[int], bool, date]] = []
     first_monday = start - timedelta(days=start.weekday())
     wk = first_monday
     while wk < start + timedelta(days=days):
         idx = [(wk + timedelta(days=k) - start).days for k in range(7)]
         inside = [i for i in idx if 0 <= i < days]
-        weeks.append((inside, len(inside) == 7))
+        weeks.append((inside, len(inside) == 7, wk))
         wk += timedelta(days=7)
 
-    hard_pen = []  # penalidades "legais" de quem tem ciclo fixo (peso máximo)
-    weekly_cap = int(profile.weekly_hours * 60 + 1e-9)
+    hard_pen: list[tuple[object, int]] = []  # penalidades "legais" de quem tem ciclo fixo (peso máximo)
+    rest_of = [prof(d).rest_between_shifts_min for d in dates]
 
-    def _bad_pairs(ids: list[str]) -> list[tuple[int, str, str]]:
-        """Pares de turnos que violam o descanso entre jornadas (gap em dias: 1 ou 2)."""
-        out = []
+    def _forbid(ei: int, *lits) -> None:
+        """Proíbe que todos os literais valham 1 juntos (penalidade para ciclo fixo)."""
+        if fixed[ei]:
+            p = m.NewBoolVar("")
+            m.Add(sum(lits) - (len(lits) - 1) <= p)
+            hard_pen.append((p, 1))
+        else:
+            m.Add(sum(lits) <= len(lits) - 1)
+
+    for ei, emp in enumerate(employees):
+        # descanso entre jornadas (só pares de turnos que a pessoa pode fazer)
+        ids = allowed_of[ei]
         for gap_days in (1, 2):
             for s1 in ids:
                 for s2 in ids:
                     gap = gap_days * 1440 + shifts[s2].start - _abs_end(shifts[s1])
-                    if gap < profile.rest_between_shifts_min:
-                        out.append((gap_days, s1, s2))
-        return out
-
-    for ei, emp in enumerate(employees):
-        # descanso entre jornadas (só pares de turnos que a pessoa pode fazer; mesma ordem de antes)
-        for gap_days, s1, s2 in _bad_pairs(allowed_of[ei]):
-            for di in range(days - gap_days):
-                a, b = x.get((ei, di, s1)), x.get((ei, di + gap_days, s2))
-                if a is None or b is None:
+                    for di in range(days - gap_days):
+                        if gap >= rest_of[di + gap_days]:
+                            continue
+                        a, b = x.get((ei, di, s1)), x.get((ei, di + gap_days, s2))
+                        if a is None or b is None:
+                            continue
+                        _forbid(ei, a, b)
+        # descanso entre jornadas com o último turno do período anterior
+        for k in (1, 2):
+            s1 = past[ei].get(start - timedelta(days=k))
+            if not isinstance(s1, Shift):
+                continue
+            for gap_days in (1, 2):
+                di = gap_days - k
+                if not 0 <= di < days:
                     continue
-                if fixed[ei]:
-                    p = m.NewBoolVar("")
-                    m.Add(a + b - 1 <= p)
-                    hard_pen.append(p)
-                else:
-                    m.Add(a + b <= 1)
+                for s2 in ids:
+                    v = x.get((ei, di, s2))
+                    if v is not None and gap_days * 1440 + shifts[s2].start - _abs_end(s1) < rest_of[di]:
+                        _forbid(ei, v)
 
-        # horas semanais (todas as semanas, inclusive parciais)
-        for idx, _full in weeks:
+        # horas semanais (todas as semanas, inclusive parciais, somando o período anterior)
+        for idx, _full, monday in weeks:
+            wp = wprof(monday)
+            cap = int(wp.weekly_hours * 60 + 1e-9)
+            before = [past[ei].get(monday + timedelta(days=k)) for k in range(7)
+                      if monday + timedelta(days=k) < start]
+            hist_min = sum(s.worked_min for s in before if isinstance(s, Shift))
             minutes = sum(shifts[s].worked_min * xv(ei, di, s) for di in idx for s in allowed_of[ei])
             if isinstance(minutes, int):
                 continue
             if fixed[ei]:
-                excess = m.NewIntVar(0, 7 * 1440, "")
-                m.Add(minutes - weekly_cap <= excess)
-                hard_pen.append(excess)
+                top = sum(max(shifts[s].worked_min for s in allowed_of[ei]) for _ in idx) + hist_min
+                excess = m.NewIntVar(0, max(0, top - cap), "")
+                m.Add(minutes + hist_min - cap <= excess)
+                hard_pen.append((excess, max(0, top - cap)))
             else:
-                m.Add(minutes <= weekly_cap)
+                m.Add(minutes <= max(0, cap - hist_min))
 
         if fixed[ei]:
             continue  # dias de trabalho/folga já estão definidos pelo ciclo
 
         pat = PATTERNS.get(emp.pattern)
         max_days = pat.max_work_days_week if pat and pat.max_work_days_week else 7
-        for idx, full in weeks:
-            m.Add(sum(work[ei, di] for di in idx) <= min(max_days, len(idx)))
-            if full and not profile.collective_agreement:
-                m.Add(sum(work[ei, di] for di in idx) <= 7 - profile.weekly_rest_days)
-        if profile.collective_agreement:
-            di = 0
-            while di < days:
-                d = dates[di]
+        for idx, full, monday in weeks:
+            wp = wprof(monday)
+            outside = [monday + timedelta(days=k) for k in range(7)]
+            outside = [d for d in outside if d < start]
+            hist_work = sum(1 for d in outside if d in past[ei] and past[ei][d] is not None)
+            hist_rest = sum(1 for d in outside if d in past[ei] and past[ei][d] is None)
+            unknown = 7 - len(idx) - hist_work - hist_rest  # inclui os dias depois do período
+            total = sum(work[ei, di] for di in idx)
+            m.Add(total <= max(0, min(max_days - hist_work, len(idx))))
+            if not wp.collective_agreement:
+                need = wp.weekly_rest_days - hist_rest - unknown
+                if need > 0:
+                    m.Add(total <= max(0, len(idx) - need))
+        di = 0
+        while di < days:
+            d = dates[di]
+            seg = [j for j in range(di, days) if dates[j].month == d.month and dates[j].year == d.year]
+            if prof(d).collective_agreement:
                 month_len = monthrange(d.year, d.month)[1]
-                seg = [j for j in range(di, days) if dates[j].month == d.month and dates[j].year == d.year]
-                need = -(-min_rest_days_in_month(month_len) * len(seg) // month_len)
-                m.Add(sum(work[ei, j] for j in seg) <= len(seg) - need)
-                di = seg[-1] + 1
-        # dias seguidos
-        win = profile.max_consecutive_days + 1
-        for di in range(days - win + 1):
-            m.Add(sum(work[ei, j] for j in range(di, di + win)) <= profile.max_consecutive_days)
-
+                known = [hd for hd in past[ei] if hd.month == d.month and hd.year == d.year]
+                hist_rest = sum(1 for hd in known if past[ei][hd] is None)
+                month_need = rest_days_needed_in_month(prof, d.year, d.month)
+                need = -(-month_need * (len(seg) + len(known)) // month_len) - hist_rest
+                m.Add(sum(work[ei, j] for j in seg) <= max(0, len(seg) - need))
+            di = seg[-1] + 1
+        # dias seguidos (janela que termina em ``end``, com o limite do dia)
+        for end in range(days):
+            mx = prof(dates[end]).max_consecutive_days
+            if end - mx < 0:
+                continue
+            m.Add(sum(work[ei, j] for j in range(end - mx, end + 1)) <= mx)
+        # dias seguidos que começam no período anterior
+        for end in range(days):
+            mx = prof(dates[end]).max_consecutive_days
+            if end - mx >= 0:
+                break
+            hist_sum = sum(1 for k in range(1, mx - end + 1)
+                           if (start - timedelta(days=k)) in past[ei]
+                           and past[ei][start - timedelta(days=k)] is not None)
+            if hist_sum:
+                m.Add(sum(work[ei, j] for j in range(0, end + 1)) <= max(0, mx - hist_sum))
     # ---- objetivo ----
     # (1) cobertura
     shortfalls = []
@@ -373,7 +487,7 @@ def generate(
             iso = m.NewBoolVar("")  # folga isolada: trabalha antes e depois
             m.Add(w0 + w2 - w1 - 1 <= iso)
             comfort.append(iso)
-        for idx, full in weeks:
+        for idx, full, _monday in weeks:
             sundays = [di for di in idx if dates[di].weekday() == 6]
             if full and sundays and not isinstance(work[ei, sundays[0]], int):
                 comfort.append(work[ei, sundays[0]])
@@ -404,67 +518,77 @@ def generate(
                 continue
             _spread(counts, len(employees))
 
-    b4 = len(comfort)
-    w35 = b4 + 1
-    b35 = w35 * sum(b for _, b in balance) + b4
-    w3 = b35 + 1
-    b3 = w3 * days * len(fair) + b35
-    w25 = b3 + 1
-    b25 = w25 * len(pref_miss) + b3
-    w2 = b25 + 1
-    b2 = w2 * len(req_miss) + b25
-    w1 = b2 + 1
-    b1 = w1 * sum(_required(demands, r, s, d) for r in roles for s in shift_ids for d in dates) + b2
-    wm = b1 + 1  # maior falta diária
-    bm = wm * sum(top for _, top in daily_max) + b1
-    wd = bm + 1  # falta diária total
-    bd = wd * daily_bound + bm
-    w0 = bd + 1
-    full_objective = (
-        w0 * sum(hard_pen) + wd * sum(daily_short) + wm * sum(v for v, _ in daily_max)
-        + w1 * sum(shortfalls) + w2 * sum(req_miss) + w25 * sum(pref_miss)
-        + w3 * sum(fair) + w35 * sum(v for v, _ in balance) + sum(comfort)
-    )
+    levels: list[tuple[str, list, int]] = [
+        ("lei", [v for v, _ in hard_pen], sum(b for _, b in hard_pen)),
+        ("mínimo diário", daily_short, daily_bound),
+        ("maior falta diária", [v for v, _ in daily_max], sum(top for _, top in daily_max)),
+        ("cobertura", shortfalls, sum(_required(demands, r, s, d) for r in roles for s in shift_ids for d in dates)),
+        ("folgas pedidas", req_miss, len(req_miss)),
+        ("turno preferido", pref_miss, len(pref_miss)),
+        ("justiça", fair, days * len(fair)),
+        ("equilíbrio de turnos", [v for v, _ in balance], sum(b for _, b in balance)),
+        ("folgas emendadas", comfort, len(comfort)),
+    ]
 
-    def _solver(limit: float) -> cp_model.CpSolver:
-        solver = cp_model.CpSolver()
-        p = solver.parameters
-        p.random_seed = seed
-        p.num_workers = 1  # busca de um fio: única forma de ser determinística com limite de tempo
-        p.max_deterministic_time = float(limit)
-        p.max_time_in_seconds = float(limit) * 3  # trava de segurança
-        return solver
+    # Etapas: com mínimo diário, a etapa 1 otimiza só a lei dos ciclos fixos e o mínimo (até metade do
+    # tempo). Com o objetivo inteiro de uma vez a busca se perde nos níveis de baixo e não acha o
+    # revezamento justo (ex.: 7 pessoas, mínimo 5, 4 semanas). Depois vem o objetivo completo; se a soma
+    # ponderada passar de SAFE_OBJECTIVE_BOUND (lojas grandes), ele é quebrado em mais etapas.
+    # Cada etapa resolvida vira teto (objetivo <= valor achado) e dica (hint) para a seguinte.
+    plan: list[tuple[list, bool]] = []  # (níveis, é etapa de preparo?)
+    if daily_short:
+        plan += [(g, True) for g in _partition(levels[:3])]
+    plan += [(g, False) for g in _partition(levels)]
+    hint_vars = list(x.values()) + [w for w in work.values() if not isinstance(w, int)]
 
     budget = float(time_limit_s)
-    if daily_short:
-        # Etapa 1: só a lei (ciclos fixos) e o mínimo diário. Com o objetivo inteiro de uma vez a
-        # busca se perde nos níveis de baixo e não acha o revezamento justo (ex.: 7 pessoas, mínimo
-        # 5, 4 semanas). O valor achado vira teto na etapa 2 e a solução vira dica (hint) completa.
-        km = sum(top for _, top in daily_max) + 1
-        kd = km * (sum(top for _, top in daily_max) + 1)
-        k0 = kd * (daily_bound + 1)
-        stage1 = k0 * sum(hard_pen) + kd * sum(daily_short) + km * sum(v for v, _ in daily_max)
-        m.Minimize(stage1)
-        solver1 = _solver(budget / 2)
-        status1 = solver1.Solve(m)
-        if status1 in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            m.Add(stage1 <= int(round(solver1.ObjectiveValue())))
-            for v in list(x.values()) + [w for w in work.values() if not isinstance(w, int)]:
-                m.AddHint(v, solver1.Value(v))
-            budget = max(budget - solver1.ResponseProto().deterministic_time, budget / 2)
-    m.Minimize(full_objective)
-    solver = _solver(budget)
-    status = solver.Solve(m)
+    remaining = budget
+    best: dict[tuple[int, int, str], int] | None = None
+    best_values: dict[str, int] = {}
+    statuses: list[int] = []
+    failed: tuple[int, list] | None = None  # (status, níveis) da etapa que não achou solução
+    for k, (group, prep) in enumerate(plan):
+        if prep:
+            limit = budget / 2 / sum(1 for _, p in plan if p)
+        else:
+            limit = remaining / sum(1 for _, p in plan[k:] if not p)
+        expr, _bound = _weighted(group)
+        m.Minimize(expr)
+        solver = _new_solver(limit, seed)
+        status = solver.Solve(m)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            failed = (status, group)
+            break
+        statuses.append(status)
+        best = {key: solver.Value(v) for key, v in x.items()}
+        best_values = {name: solver.Value(sum(terms)) for name, terms, _ in levels if terms}
+        used = solver.ResponseProto().deterministic_time
+        remaining = max(remaining - used, budget / 2) if prep else max(remaining - used, 0.0)
+        if k + 1 < len(plan):
+            m.Add(expr <= int(round(solver.ObjectiveValue())))
+            m.ClearHints()
+            for v in hint_vars:
+                m.AddHint(v, solver.Value(v))
+
+    if best is None and failed is not None and failed[0] == cp_model.UNKNOWN:
+        # nada achado no tempo: última tentativa só com a lei, o mínimo diário e a cobertura
+        expr, _bound = _weighted(levels[:4])
+        m.Minimize(expr)
+        m.ClearHints()
+        solver = _new_solver(max(1.0, budget / 2), seed)
+        status = solver.Solve(m)
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            statuses.append(status)
+            best = {key: solver.Value(v) for key, v in x.items()}
+            best_values = {name: solver.Value(sum(terms)) for name, terms, _ in levels if terms}
 
     schedule = Schedule(start, days, workdays=dict(workdays))
-    ok = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
     for ei, emp in enumerate(employees):
         for di, d in enumerate(dates):
             chosen = None
-            if ok:
+            if best is not None:
                 for s in allowed_of[ei]:
-                    v = x.get((ei, di, s))
-                    if v is not None and solver.Value(v):
+                    if best.get((ei, di, s)):
                         chosen = s
                         break
             elif fixed[ei] and not isinstance(work[ei, di], int):
@@ -473,4 +597,43 @@ def generate(
                 if works_on(cycle, emp.cycle_offset, start, d):
                     chosen = allowed_of[ei][0]
             schedule.cells[(emp.id, d)] = chosen
+
+    secs = f"{budget:g} s"
+    if best is None:
+        schedule.status = STATUS_NONE
+        if failed and failed[0] == cp_model.INFEASIBLE:
+            schedule.status_reason = (
+                "As regras não fecham com estes dados (ex.: escala anterior, ciclos e afastamentos se "
+                "contradizem). Confira o histórico e os afastamentos.")
+        elif failed and failed[0] == cp_model.MODEL_INVALID:
+            schedule.status_reason = "Erro interno ao montar o modelo da escala; avise o suporte."
+        else:
+            schedule.status_reason = (
+                f"Nenhuma escala encontrada em {secs}. Aumente o tempo de geração ou gere por semana. "
+                "Só os ciclos fixos (6x2, 12x36...) foram preenchidos.")
+    elif failed is not None:
+        skipped = [name for name, terms, _ in failed[1] if terms and name not in ("lei", "mínimo diário", "maior falta diária")]
+        schedule.status = STATUS_PARTIAL
+        schedule.status_reason = (
+            f"O tempo ({secs}) acabou antes da etapa final; foi usada a escala da etapa anterior, que respeita "
+            "a lei e prioriza o mínimo de pessoas por dia"
+            + (f", mas não otimizou: {', '.join(skipped)}" if skipped else "")
+            + ". Gere de novo com mais tempo para melhorar.")
+    elif all(s == cp_model.OPTIMAL for s in statuses):
+        schedule.status = STATUS_OPTIMAL
+        schedule.status_reason = "A melhor escala possível com estas regras, equipe e pedidos."
+    else:
+        schedule.status = STATUS_GOOD
+        schedule.status_reason = (
+            f"Escala completa e dentro das regras, mas o tempo ({secs}) acabou antes de provar que é a "
+            "melhor; gerar com mais tempo pode melhorar justiça e preferências.")
+    notes = []
+    if best_values.get("lei"):
+        notes.append("há escalas de ciclo fixo que passam dos limites legais (veja os alertas)")
+    if best_values.get("mínimo diário"):
+        notes.append(f"faltam {best_values['mínimo diário']} pessoa(s)-dia para o mínimo diário")
+    if best_values.get("cobertura"):
+        notes.append(f"faltam {best_values['cobertura']} pessoa(s)-turno na cobertura dos turnos")
+    if notes:
+        schedule.status_reason += " Atenção: " + "; ".join(notes) + "."
     return schedule
