@@ -49,6 +49,19 @@ Objetivo (pesos lexicográficos, nesta ordem):
 Limitação: sem ``Demand``/``DailyMinimum`` que exija, nada obriga a pessoa a trabalhar todos os dias
 do estilo (o gerador não cria dias de trabalho sem necessidade).
 
+Expediente flexível (``WorkDay``, ver ``workday.py``): com ``workdays`` (``employee.id -> WorkDay``) a
+pessoa trabalha, em cada dia de trabalho, exatamente aquele expediente. Por dentro ele vira um turno
+sintético por pessoa (``Shift.from_workday``, id ``workday_shift_id(employee.id)``), então:
+- as horas semanais somam o ``work_min`` real de cada dia (42 h em 5 dias de 504 min = 2520 min, dentro
+  do teto; nada de 8 h fixas);
+- o descanso entre jornadas usa a saída de um dia e a entrada do outro;
+- as células da escala trazem o id sintético e ``Schedule.workdays`` guarda os expedientes.
+Com ``workdays`` None, ``resolve_workdays`` é chamado automaticamente: para todas as pessoas quando
+``shifts`` está vazio, senão só para quem tem ``entry``/``lunch_start``/``lunch_min`` preenchido (as
+outras continuam nos turnos). ``weekly_hours`` sobrescreve ``profile.weekly_hours`` (teto semanal e
+minutos por dia); ``workday_options`` vai direto para ``resolve_workdays`` (janelas, almoço, etc.).
+Sem expediente flexível, o modelo é exatamente o de antes (mesmas variáveis, na mesma ordem).
+
 Horas extras: esta versão NÃO cria hora extra (``Schedule.overtime_min`` sai vazio).
 ``allow_overtime=True`` fica para a próxima versão e hoje levanta ``NotImplementedError``.
 
@@ -70,7 +83,9 @@ from datetime import date, timedelta
 
 from ortools.sat.python import cp_model
 
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift
+from dataclasses import replace
+
+from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, workday_shift_id
 from .patterns import PATTERNS, cycle_for, works_on
 from .rules import LegalProfile, min_rest_days_in_month
 from .staffing import daily_role_keys, required_daily
@@ -119,14 +134,44 @@ def generate(
     seed: int = 0,
     allow_overtime: bool = False,
     daily_minimums: list[DailyMinimum] | None = None,
+    workdays: dict[str, WorkDay] | None = None,
+    weekly_hours: float | None = None,
+    workday_options: dict | None = None,
 ) -> Schedule:
     """Gera uma escala. Ver o docstring do módulo para regras, prioridades e limitações."""
     if allow_overtime:
         raise NotImplementedError("Hora extra no gerador fica para a próxima versão.")
 
+    shifts = dict(shifts or {})
+    daily_minimums = list(daily_minimums or [])
+    if weekly_hours is not None:
+        profile = replace(profile, weekly_hours=weekly_hours)
+    if workdays is None:
+        flex = employees if not shifts else [e for e in employees if e.has_workday_fields]
+        if flex:
+            from .workday import resolve_workdays
+
+            opts = {"daily_minimums": daily_minimums, "seed": seed,
+                    "time_limit_s": min(5.0, max(0.2, float(time_limit_s) / 4)), **(workday_options or {})}
+            workdays = resolve_workdays(flex, profile, **opts)
+    workdays = {k: v for k, v in (workdays or {}).items() if any(e.id == k for e in employees)}
+    synthetic: set[str] = set()
+    if workdays:
+        plain_ids = tuple(sorted(shifts))
+        adapted = []
+        for emp in employees:
+            wd = workdays.get(emp.id)
+            if wd is None:
+                adapted.append(emp if emp.allowed_shifts else replace(emp, allowed_shifts=plain_ids))
+                continue
+            sid = workday_shift_id(emp.id)
+            shifts[sid] = Shift.from_workday(wd, sid, f"Expediente de {emp.name}")
+            synthetic.add(sid)
+            adapted.append(replace(emp, allowed_shifts=(sid,), preferred_shift=None))
+        employees = adapted
+
     dates = [start + timedelta(days=i) for i in range(days)]
     shift_ids = sorted(shifts)
-    daily_minimums = list(daily_minimums or [])
     for emp in employees:
         if emp.preferred_shift is not None and emp.preferred_shift not in shifts:
             raise ValueError(f"Turno preferido {emp.preferred_shift!r} de {emp.name} não existe.")
@@ -173,18 +218,20 @@ def generate(
     hard_pen = []  # penalidades "legais" de quem tem ciclo fixo (peso máximo)
     weekly_cap = int(profile.weekly_hours * 60 + 1e-9)
 
-    # pares de turnos que violam o descanso entre jornadas (gap em dias: 1 ou 2)
-    bad_pairs = []
-    for gap_days in (1, 2):
-        for s1 in shift_ids:
-            for s2 in shift_ids:
-                gap = gap_days * 1440 + shifts[s2].start - _abs_end(shifts[s1])
-                if gap < profile.rest_between_shifts_min:
-                    bad_pairs.append((gap_days, s1, s2))
+    def _bad_pairs(ids: list[str]) -> list[tuple[int, str, str]]:
+        """Pares de turnos que violam o descanso entre jornadas (gap em dias: 1 ou 2)."""
+        out = []
+        for gap_days in (1, 2):
+            for s1 in ids:
+                for s2 in ids:
+                    gap = gap_days * 1440 + shifts[s2].start - _abs_end(shifts[s1])
+                    if gap < profile.rest_between_shifts_min:
+                        out.append((gap_days, s1, s2))
+        return out
 
     for ei, emp in enumerate(employees):
-        # descanso entre jornadas
-        for gap_days, s1, s2 in bad_pairs:
+        # descanso entre jornadas (só pares de turnos que a pessoa pode fazer; mesma ordem de antes)
+        for gap_days, s1, s2 in _bad_pairs(allowed_of[ei]):
             for di in range(days - gap_days):
                 a, b = x.get((ei, di, s1)), x.get((ei, di + gap_days, s2))
                 if a is None or b is None:
@@ -333,7 +380,7 @@ def generate(
 
     # (3b) equilíbrio de turnos diurnos: por pessoa sem preferência e por dia
     balance = []
-    day_ids = [s for s in shift_ids if not _is_night(shifts[s])]
+    day_ids = [s for s in shift_ids if not _is_night(shifts[s]) and s not in synthetic]
 
     def _spread(exprs: list, bound: int) -> None:
         hi = m.NewIntVar(0, bound, "")
@@ -409,7 +456,7 @@ def generate(
     solver = _solver(budget)
     status = solver.Solve(m)
 
-    schedule = Schedule(start, days)
+    schedule = Schedule(start, days, workdays=dict(workdays))
     ok = status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
     for ei, emp in enumerate(employees):
         for di, d in enumerate(dates):
