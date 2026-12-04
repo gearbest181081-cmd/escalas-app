@@ -1,0 +1,4 @@
+binaries/*.exe
+binaries/motor-*
+target/
+gen/

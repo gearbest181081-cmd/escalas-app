@@ -187,6 +187,12 @@ export function Gerar({ ctx }: TelaProps) {
               <button className="bt" style={{ fontWeight: 700 }} onClick={() => { atualizar({ escala: e, aceitos: {} }); setAprovada(true) }}>{aprovada ? 'Escala aprovada' : 'Aprovar escala'}</button>
             </div>
           </div>
+          {e.status && (
+            <div role="status" style={{ padding: '12px 18px', borderRadius: 14, background: '#F2F4F7', border: '1px solid #EAECF0', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <strong style={{ fontSize: 15, color: '#0B3B45' }}>Resultado do gerador: {e.status}</strong>
+              {e.statusReason && <span style={{ fontSize: 14.5, color: '#475467' }}>{e.statusReason}</span>}
+            </div>
+          )}
           {alertas.length > 0 ? (
             <div style={{ padding: '16px 20px', borderRadius: 14, background: '#FFFAEB', border: '1px solid #FEDF89', display: 'flex', flexDirection: 'column', gap: 6 }}>
               <strong style={{ fontSize: 15, color: '#93370D' }}>Atenção: {alertas.length} {alertas.length === 1 ? 'alerta' : 'alertas'}. Você pode manter assim, mas o programa vai registrar o alerta.</strong>

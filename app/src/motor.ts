@@ -53,6 +53,10 @@ export interface Escala {
   /** minutos de trabalho por dia, fora o almoço */
   duracaoDia: number
   pessoas: PessoaEscala[]
+  /** resultado do gerador do motor Python: "ótima" | "boa" | "parcial" | "sem solução" (ausente no motor simulado) */
+  status?: string
+  /** explicação em português do status */
+  statusReason?: string
 }
 
 export type Nivel = 'violacao' | 'acordo' | 'aviso'
