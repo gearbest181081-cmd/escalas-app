@@ -295,3 +295,16 @@ def test_turno_apagado_nao_quebra_e_alerta():
     assert len(t01) == 1 and t01[0].day == START + timedelta(days=1) and "'X'" in t01[0].message
     # o dia conta como trabalhado (sem C04), mas sem horas
     assert not any(a.code == "C04" and a.day == START + timedelta(days=1) for a in alerts)
+
+
+# ---------------- QA 04/12: 5x2 com equipe maior que o mínimo ----------------
+
+def test_5x2_com_sobra_de_equipe_fecha_cinco_dias_por_semana():
+    """Antes, com 7 pessoas e mínimo 3 o gerador dava só 2-4 dias por semana (horas semanais muito abaixo)."""
+    emps = [Employee(f"p{i}", f"P{i}", "equipe", entry=8 * 60, lunch_start=12 * 60) for i in range(7)]
+    sched = generate(date(2026, 12, 21), 14, emps, {}, [], PROFILE, time_limit_s=6, daily_minimums=[DailyMinimum(3)])
+    for e in emps:
+        for sem in (date(2026, 12, 21), date(2026, 12, 28)):
+            dias = sum(1 for k in range(7) if sched.shift_of(e.id, sem + timedelta(days=k)))
+            assert dias == 5, (e.id, sem, dias)
+    assert min(_por_dia(sched, emps, 14)) >= 3

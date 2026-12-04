@@ -288,6 +288,8 @@ def generate(
         weeks.append((inside, len(inside) == 7, wk))
         wk += timedelta(days=7)
 
+    days_gap: list = []  # dias de trabalho que faltam para fechar a jornada semanal (5x2)
+    days_gap_bound = 0
     hard_pen: list[tuple[object, int]] = []  # penalidades "legais" de quem tem ciclo fixo (peso máximo)
     rest_of = [prof(d).rest_between_shifts_min for d in dates]
 
@@ -360,6 +362,15 @@ def generate(
             unknown = 7 - len(idx) - hist_work - hist_rest  # inclui os dias depois do período
             total = sum(work[ei, di] for di in idx)
             m.Add(total <= max(0, min(max_days - hist_work, len(idx))))
+            # jornada: quem tem folga de sobra (equipe maior que o mínimo) ainda deve fechar os dias da semana
+            avail = sum(1 for di in idx if not isinstance(work[ei, di], int))
+            target = min(max_days - hist_work, len(idx)) if full else (len(idx) * max_days) // 7
+            target = max(0, min(target, avail))
+            if target > 0 and not isinstance(total, int):
+                gap = m.NewIntVar(0, target, "")
+                m.Add(total + gap >= target)
+                days_gap.append(gap)
+                days_gap_bound += target
             if not wp.collective_agreement:
                 need = wp.weekly_rest_days - hist_rest - unknown
                 if need > 0:
@@ -525,6 +536,7 @@ def generate(
         ("cobertura", shortfalls, sum(_required(demands, r, s, d) for r in roles for s in shift_ids for d in dates)),
         ("folgas pedidas", req_miss, len(req_miss)),
         ("turno preferido", pref_miss, len(pref_miss)),
+        ("dias da jornada", days_gap, days_gap_bound),
         ("justiça", fair, days * len(fair)),
         ("equilíbrio de turnos", [v for v, _ in balance], sum(b for _, b in balance)),
         ("folgas emendadas", comfort, len(comfort)),
