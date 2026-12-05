@@ -19,7 +19,7 @@ No Windows empacotado: `motor.exe generate|validate` (ver `engine/build_sidecar.
 | Campo | Tipo | Notas |
 |---|---|---|
 | `employees` | lista | `id` (obrigatório), `name`, `role` ("equipe"), `pattern` ("5x2", "6x2", "12x36", "custom"), `custom_cycle`, `cycle_offset`, `allowed_shifts`, `preferred_shift`, `unavailable` (datas = folga obrigatória), `requested_off`, `entry`, `lunch_start`, `lunch_min` (expediente flexível; o que faltar o motor escolhe) |
-| `shifts` | lista | `id`, `name`, `start`, `end`, `break_min`. Vazio = só expediente flexível |
+| `shifts` | lista | `id`, `name`, `start`, `end`, `break_min`, `break_start` (opcional, minutos ou `"HH:MM"`: início do intervalo, usado na hora noturna; sem ele o intervalo é suposto fora de 22h–5h enquanto couber). Vazio = só expediente flexível |
 | `demands` | lista | `shift_id`, `role`, `minimum`, `weekday` (0=segunda), `on` |
 | `daily_minimums` | lista | `minimum`, `role`, `weekday`, `on` (pessoas mínimas por dia) |
 | `profile` | objeto | ver abaixo |
@@ -53,7 +53,7 @@ No Windows empacotado: `motor.exe generate|validate` (ver `engine/build_sidecar.
 
 Pedido: campos comuns mais `start`, `days` (obrigatórios), `seed` (0), `time_limit_s` (10), `weekly_hours` (sobrescreve a jornada semanal do perfil), `workdays` (`id -> {entry, lunch_start, lunch_min, work_min}`; se ausente o motor resolve), `workday_options` (ex.: `{"work_days_per_week": 6, "day_min": 720}`), `locks` (travas, abaixo).
 
-Resposta: `{"ok": true, "schedule": Schedule, "alerts": [Alert]}`. Os alertas são do validador sobre a escala gerada. Mesma entrada e mesmo `seed` dão a mesma escala, em qualquer máquina (o número de fios da busca é fixo).
+Resposta: `{"ok": true, "schedule": Schedule, "alerts": [Alert], "night_work": [NightWork]}`. Os alertas são do validador sobre a escala gerada. Mesma entrada e mesmo `seed` dão a mesma escala, em qualquer máquina (o número de fios da busca é fixo).
 
 `time_limit_s` é o tempo **máximo** (em unidades determinísticas do solver, perto de 1–1,5 s cada). O motor costuma terminar antes: com 20 pessoas 5x2, 28 dias e mínimo diário, ~3,5–4 s numa máquina de 4 núcleos com `time_limit_s` 10 (antes ~15 s; ~30 s no computador do cliente).
 
@@ -82,7 +82,7 @@ Resposta: `{"ok": true, "schedule": Schedule, "alerts": [Alert]}`. Os alertas s�
 
 Pedido: campos comuns mais `schedule` (obrigatório, pode trazer `day_workdays`) e `workdays` opcional (somam-se aos de `schedule.workdays`).
 
-Resposta: `{"ok": true, "alerts": [Alert]}`.
+Resposta: `{"ok": true, "alerts": [Alert], "night_work": [NightWork]}`.
 
 ## Alert
 
@@ -90,7 +90,19 @@ Resposta: `{"ok": true, "alerts": [Alert]}`.
 {"code": "J01", "level": "violacao", "employee_id": "p0", "day": "2026-12-14", "message": "...", "reference": "..."}
 ```
 
-`level`: `"violacao"`, `"depende_de_acordo"` ou `"aviso"`. `employee_id` e `day` podem ser `null`. Os alertas orientam e nunca bloqueiam.
+`level`: `"violacao"`, `"depende_de_acordo"` ou `"aviso"` (`N01` = trabalho noturno e adicional, informativo). `employee_id` e `day` podem ser `null`. Os alertas orientam e nunca bloqueiam.
+
+## Hora noturna reduzida e `NightWork`
+
+Entre 22h e 5h a hora vale 52min30s (CLT art. 73, § 1º): cada minuto de relógio nesse horário conta 60/52,5 = 8/7. O gerador (teto de horas da semana) e o validador (J01 semanal e J02 limite diário) usam esse tempo computado; quem não trabalha à noite tem as contas exatamente como antes. O intervalo/almoço não conta como trabalho noturno.
+
+`night_work` lista, por pessoa e semana (segunda a domingo, só dias da escala) com trabalho noturno:
+
+```json
+{"employee_id": "p0", "week_start": "2027-01-04", "clock_min": 1680, "computed_min": 1920, "premium_min": 384}
+```
+
+`clock_min` = minutos de relógio entre 22h e 5h; `computed_min` = os mesmos com a hora reduzida; `premium_min` = adicional noturno mínimo (20% do tempo computado, CLT art. 73) em minutos de hora normal. Lista vazia sem trabalho noturno. A mesma informação sai como alerta `N01` (`level` `"aviso"`, só informação, nunca violação).
 
 ## Limitações conhecidas
 

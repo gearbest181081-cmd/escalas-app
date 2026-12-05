@@ -19,6 +19,10 @@ conferidas: o alerta sai só quando a falta é certa, contando os dias desconhec
 Turno apagado: célula com id de turno que não existe gera T01 (aviso); o dia conta como trabalhado, mas
 sem horário (fica fora das horas, do D04 e da jornada diária).
 
+Hora noturna reduzida (CLT art. 73, § 1º): minutos trabalhados entre 22h e 5h contam 8/7 (hora de
+52min30s) em J01 e J02 (``Shift.night_min``, ``WorkDay.night_min``). N01 (aviso, só informação): minutos
+noturnos e adicional noturno da semana (``night_report``).
+
 Jornada e intervalo (CLT art. 58, 59 e 71): J02 = dia acima de ``daily_hours + overtime_max_per_day``
 (10 h), violação (no 12x36, depende de acordo, CLT art. 59-A); a jornada de 8h24 (42 h em 5 dias) não é
 alertada. L01 = almoço fora de 1 h–2 h em jornada acima de 6 h (abaixo de 30 min é violação); L03 = menos
@@ -31,7 +35,8 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, hhmm, past_days
+from .models import (NIGHT_PREMIUM, DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, hhmm,
+                     past_days)
 from .rules import LegalProfile, ProfileLike, profile_on, rest_days_needed_in_month, week_profile
 from .staffing import daily_role_keys, required_daily, staffing_gap
 
@@ -77,20 +82,32 @@ def break_alerts(emp: Employee, work_min: int, break_min: int, day: date | None)
     return []
 
 
-def _j02(emp: Employee, work_min: int, profile: LegalProfile, day: date | None) -> list[Alert]:
-    """Dia acima do teto diário (jornada normal + horas extras = 10 h). 8h24 com 42 h/semana não alerta."""
+def _computed(minutes_x7: int) -> int:
+    """Minutos computados (hora noturna reduzida) a partir de 7 x minutos, arredondados ao minuto."""
+    return (minutes_x7 + 3) // 7
+
+
+def _j02(emp: Employee, work_min: int, profile: LegalProfile, day: date | None, night_min: int = 0) -> list[Alert]:
+    """Dia acima do teto diário (jornada normal + horas extras = 10 h). 8h24 com 42 h/semana não alerta.
+    Minutos noturnos (22h–5h) contam 8/7 (hora de 52min30s, CLT art. 73, § 1º)."""
     limit = int(round((profile.daily_hours + profile.overtime_max_per_day) * 60))
-    if work_min <= limit:
+    if 7 * work_min + night_min <= 7 * limit:
         return []
+    shown = _fmt(work_min)
+    ref_night = ""
+    if night_min:
+        shown = (f"{_fmt(work_min)} de relógio ({_fmt(_computed(7 * work_min + night_min))} contando a hora "
+                 f"noturna reduzida de {_fmt(night_min)} entre 22h e 5h)")
+        ref_night = "; art. 73, § 1º"
     if emp.pattern == "12x36":
         return [Alert("J02", "depende_de_acordo", emp.id, day,
-            f"{emp.name} trabalha {_fmt(work_min)} no dia, acima de {_fmt(limit)}. Na escala 12x36 isso vale "
+            f"{emp.name} trabalha {shown} no dia, acima de {_fmt(limit)}. Na escala 12x36 isso vale "
             "com acordo individual escrito, convenção ou acordo coletivo.",
-            "CLT art. 59-A")]
+            "CLT art. 59-A" + ref_night)]
     return [Alert("J02", "violacao", emp.id, day,
-        f"{emp.name} trabalha {_fmt(work_min)} no dia; o máximo é {_fmt(limit)} "
+        f"{emp.name} trabalha {shown} no dia; o máximo é {_fmt(limit)} "
         f"({profile.daily_hours:g} h + {profile.overtime_max_per_day:g} h extras).",
-        "CLT art. 58 e 59")]
+        "CLT art. 58 e 59" + ref_night)]
 
 
 def workday_alerts(emp: Employee, wd: WorkDay, profile: LegalProfile, day: date | None = None) -> list[Alert]:
@@ -102,8 +119,66 @@ def workday_alerts(emp: Employee, wd: WorkDay, profile: LegalProfile, day: date 
             f"O almoço de {emp.name} não cabe no expediente: " + "; ".join(problems) + ".",
             "CLT art. 71"))
     alerts.extend(break_alerts(emp, wd.work_min, wd.lunch_min, day))
-    alerts.extend(_j02(emp, wd.work_min, profile, day))
+    alerts.extend(_j02(emp, wd.work_min, profile, day, wd.night_min))
     return alerts
+
+
+@dataclass(frozen=True)
+class NightWeek:
+    """Trabalho noturno (22h–5h) de uma pessoa numa semana (segunda a domingo), só com os dias da escala.
+
+    ``clock_min``: minutos de relógio no horário noturno; ``computed_min``: os mesmos minutos contados com a
+    hora reduzida de 52min30s (x 8/7, arredondado ao minuto); ``premium_min``: o adicional noturno mínimo
+    (20% sobre o tempo computado, CLT art. 73) em minutos de hora normal. Informação, não alerta de lei.
+    """
+
+    employee_id: str
+    week_start: date  # segunda-feira
+    clock_min: int
+    computed_min: int
+    premium_min: int
+
+
+def night_report(
+    schedule: Schedule,
+    employees: list[Employee],
+    shifts: dict[str, Shift] | None,
+    workdays: dict[str, WorkDay] | None = None,
+    day_workdays: dict[tuple[str, date], WorkDay] | None = None,
+) -> list[NightWeek]:
+    """Minutos noturnos e adicional noturno por pessoa e semana (só semanas com trabalho noturno)."""
+    shifts = shifts or {}
+    workdays = {**schedule.workdays, **(workdays or {})}
+    day_wds = {**schedule.day_workdays, **(day_workdays or {})}
+    end = schedule.start + timedelta(days=schedule.days)
+    out = []
+    for emp in employees:
+        for week in _weeks(schedule):
+            night = 0
+            for d in week:
+                cell = schedule.shift_of(emp.id, d) if schedule.start <= d < end else None
+                if not cell:
+                    continue
+                wd = day_wds.get((emp.id, d)) or workdays.get(emp.id)
+                if wd is not None:
+                    night += wd.night_min
+                elif cell in shifts:
+                    night += shifts[cell].night_min
+            if night:
+                computed = _computed(8 * night)
+                out.append(NightWeek(emp.id, week[0], night, computed, int(round(computed * NIGHT_PREMIUM))))
+    return out
+
+
+def night_alerts(report: list[NightWeek], employees: list[Employee], start: date) -> list[Alert]:
+    """N01 (aviso informativo): horas noturnas e adicional noturno da semana. Nunca é violação."""
+    names = {e.id: e.name for e in employees}
+    return [Alert("N01", "aviso", nw.employee_id, max(nw.week_start, start),
+        f"{names.get(nw.employee_id, nw.employee_id)} trabalha {_fmt(nw.clock_min)} de relógio entre 22h e 5h "
+        f"na semana de {nw.week_start:%d/%m}, que contam {_fmt(nw.computed_min)} (hora noturna de 52min30s). "
+        f"Adicional noturno de pelo menos 20% sobre essas horas (equivale a {_fmt(nw.premium_min)} de hora "
+        "normal na folha). Só informação.",
+        "CLT art. 73") for nw in report]
 
 
 def validate(
@@ -182,7 +257,7 @@ def validate(
                 ot = schedule.overtime_min.get((emp.id, d), 0)
                 if ot and ot not in seen_ot:
                     seen_ot.add(ot)
-                    alerts.extend(_j02(emp, workdays[emp.id].work_min + ot, prof(d), d))
+                    alerts.extend(_j02(emp, workdays[emp.id].work_min + ot, prof(d), d, workdays[emp.id].night_min))
         else:  # turnos fixos: uma vez por turno usado (e por valor de hora extra)
             seen = set()
             for d in days_worked:
@@ -198,21 +273,26 @@ def validate(
                 if not any(c == cell for c, _ in seen) and sh.break_min > 0:
                     alerts.extend(break_alerts(emp, sh.worked_min, sh.break_min, d))
                 seen.add((cell, ot))
-                alerts.extend(_j02(emp, sh.worked_min + ot, prof(d), d))
+                alerts.extend(_j02(emp, sh.worked_min + ot, prof(d), d, sh.night_min))
         # J01 e D01: por semana (parciais também, somando o período anterior; o resto conta como folga)
         for week in _weeks(schedule):
             wp = wprof(week[0])
             known = [d for d in week if in_range(d) or d in past]
             unknown = 7 - len(known)
-            minutes = sum(sh.worked_min for d in known if (sh := shift_on(d)))
-            hours = minutes / 60
+            day_shifts = [sh for d in known if (sh := shift_on(d))]
+            night = sum(sh.night_min for sh in day_shifts)
+            # hora noturna reduzida: 7 x minutos computados = 7 x trabalhados + noturnos (exato em inteiros)
+            hours = sum(sh.computed_x7 for sh in day_shifts) / 420
             rests = sum(1 for d in known if not worked(d))
             day0 = max(week[0], start)
             partial = " (somando os dias conhecidos desta semana fora da escala)" if unknown or week[0] < start else ""
             if hours > wp.weekly_hours + 1e-9:
                 alerts.append(Alert("J01", "violacao", emp.id, day0,
                     f"{emp.name} tem {hours:g} h na semana de {week[0]:%d/%m}{partial}; o limite é "
-                    f"{wp.weekly_hours:g} h.", "EC 141"))
+                    f"{wp.weekly_hours:g} h"
+                    + (f" (contando a hora noturna reduzida: {_fmt(night)} de relógio entre 22h e 5h valem "
+                       f"{_fmt(_computed(8 * night))})" if night else "")
+                    + ".", "EC 141" + ("; CLT art. 73, § 1º" if night else "")))
             if rests + unknown < wp.weekly_rest_days and not wp.collective_agreement:
                 alerts.append(Alert("D01", "violacao", emp.id, day0,
                     f"{emp.name} tem {rests} folga(s) na semana de {week[0]:%d/%m}{partial}; a lei pede "
@@ -299,4 +379,6 @@ def validate(
                 f"Para cumprir o mínimo de pessoas por dia dentro da lei, {alvo} precisa de mais {gap} "
                 f"pessoa(s) ({weekly_need} dias de trabalho por semana; a equipe atual cobre menos).",
                 "Configuração do cliente"))
+    # N01: trabalho noturno e adicional (informação)
+    alerts.extend(night_alerts(night_report(schedule, employees, shifts, workdays, day_wds), employees, start))
     return alerts

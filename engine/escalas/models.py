@@ -4,6 +4,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+# Hora noturna reduzida (CLT art. 73): das 22h às 5h a hora vale 52min30s, então cada minuto de relógio
+# noturno conta 60/52,5 = 8/7 de minuto. Para contas exatas em inteiros: tempo computado x 7 =
+# 7 x minutos trabalhados + minutos noturnos (o acréscimo é 1/7 do minuto noturno).
+NIGHT_START, NIGHT_END = 22 * 60, 5 * 60
+NIGHT_HOUR_MIN = 52.5
+NIGHT_PREMIUM = 0.20  # adicional noturno urbano (CLT art. 73, caput): 20% sobre a hora diurna
+
+
+def night_overlap(a: int, b: int) -> int:
+    """Minutos de relógio de ``[a, b)`` (minutos desde 00:00 do dia, podendo passar de 1440) dentro de 22h–5h."""
+    total = 0
+    for base in range(((a // 1440) - 1) * 1440, b + 1, 1440):
+        lo, hi = base + NIGHT_START, base + 1440 + NIGHT_END
+        total += max(0, min(b, hi) - max(a, lo))
+    return total
+
 
 @dataclass(frozen=True)
 class Shift:
@@ -12,6 +28,9 @@ class Shift:
     start: int  # minutos desde 00:00
     end: int  # minutos desde 00:00; se <= start, termina no dia seguinte
     break_min: int = 0
+    # início do intervalo (minutos desde 00:00 do dia de entrada; pode passar de 1440). None = não informado:
+    # para a hora noturna, o intervalo é suposto fora do período noturno enquanto couber (conta mais noite)
+    break_start: int | None = None
 
     @property
     def duration_min(self) -> int:
@@ -26,11 +45,30 @@ class Shift:
     def worked_hours(self) -> float:
         return self.worked_min / 60
 
+    @property
+    def night_min(self) -> int:
+        """Minutos trabalhados (de relógio, sem o intervalo) entre 22h e 5h."""
+        end = self.start + self.duration_min
+        clock = night_overlap(self.start, end)
+        if not clock or not self.break_min:
+            return clock
+        if self.break_start is None:
+            return min(clock, self.worked_min)
+        bs = self.break_start if self.break_start >= self.start else self.break_start + 1440
+        be = min(bs + self.break_min, end)
+        return clock - (night_overlap(bs, be) if be > bs else 0)
+
+    @property
+    def computed_x7(self) -> int:
+        """7 x minutos computados (hora noturna reduzida): ``7 * worked_min + night_min``."""
+        return 7 * self.worked_min + self.night_min
+
     @classmethod
     def from_workday(cls, workday: "WorkDay", id: str = "expediente", name: str = "Expediente") -> "Shift":
         """Turno equivalente ao expediente (entrada, saída e almoço como intervalo), para o
         validador e o gerador baseados em turnos. ``worked_min`` fica igual a ``workday.work_min``."""
-        return cls(id, name, workday.entry, workday.exit % 1440, workday.lunch_min)
+        return cls(id, name, workday.entry, workday.exit % 1440, workday.lunch_min,
+                   workday.lunch_start if workday.lunch_min else None)
 
 
 def daily_work_min(weekly_hours: float, work_days_per_week: int = 5) -> int:
@@ -82,6 +120,13 @@ class WorkDay:
     @property
     def work_after_lunch(self) -> int:
         return self.work_min - self.work_before_lunch
+
+    @property
+    def night_min(self) -> int:
+        """Minutos trabalhados (sem o almoço) entre 22h e 5h."""
+        if not self.lunch_min:
+            return night_overlap(self.entry, self.exit)
+        return night_overlap(self.entry, self.lunch_start) + night_overlap(self.lunch_end, self.exit)
 
     def is_present(self, t: int) -> bool:
         """True se no minuto ``t`` (desde 00:00 do dia) a pessoa está trabalhando (fora do almoço)."""

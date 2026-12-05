@@ -21,7 +21,8 @@ Regras duras (nunca violadas para quem tem escala semanal flexível, como 5x2):
 - descanso mínimo entre jornadas (``rest_between_shifts_min``), contando turnos que cruzam a
   meia-noite e o último turno do histórico;
 - no máximo ``max_consecutive_days`` dias de trabalho seguidos, contando o fim do histórico;
-- em cada semana (segunda a domingo): horas <= ``weekly_hours`` (somando os dias do histórico) e
+- em cada semana (segunda a domingo): horas <= ``weekly_hours`` (somando os dias do histórico; entre 22h
+  e 5h a hora vale 52min30s, CLT art. 73, § 1º, ver ``Shift.night_min``) e
   folgas >= ``weekly_rest_days``. Em semanas parciais, os dias que não são conhecidos (fora do período e
   do histórico) contam como folga, então a regra só exige o que é certo. Com ``collective_agreement`` a
   folga semanal vira média mensal: em cada mês civil coberto pelo período, folgas >=
@@ -522,12 +523,20 @@ def generate(
             cap = int(wp.weekly_hours * 60 + 1e-9)
             before = [past[ei].get(monday + timedelta(days=k)) for k in range(7)
                       if monday + timedelta(days=k) < start]
-            hist_min = sum(s.worked_min for s in before if isinstance(s, Shift))
-            minutes = sum(shift_at(ei, di, s).worked_min * xv(ei, di, s) for di in idx for s in allowed_of[ei])
+            before = [s for s in before if isinstance(s, Shift)]
+            # hora noturna reduzida (CLT art. 73, § 1º): se a semana tem algum minuto noturno possível, a conta
+            # é feita em 7 x minutos computados (exata em inteiros); sem noite, a conta é a de sempre
+            night = any(s.night_min for s in before) or any(
+                shift_at(ei, di, s).night_min for di in idx for s in allowed_of[ei])
+            val = (lambda sh: sh.computed_x7) if night else (lambda sh: sh.worked_min)
+            if night:
+                cap *= 7
+            hist_min = sum(val(s) for s in before)
+            minutes = sum(val(shift_at(ei, di, s)) * xv(ei, di, s) for di in idx for s in allowed_of[ei])
             if isinstance(minutes, int):
                 continue
             if fixed[ei]:
-                top = sum(max(shift_at(ei, di, s).worked_min for s in allowed_of[ei]) for di in idx) + hist_min
+                top = sum(max(val(shift_at(ei, di, s)) for s in allowed_of[ei]) for di in idx) + hist_min
                 excess = m.NewIntVar(0, max(0, top - cap), "")
                 m.Add(minutes + hist_min - cap <= excess)
                 hard_pen.append((excess, max(0, top - cap)))

@@ -14,7 +14,7 @@ from typing import Any
 from .generator import generate
 from .models import LOCK_OFF, LOCK_WORK, DailyMinimum, Demand, Employee, Lock, Schedule, Shift, WorkDay
 from .rules import LegalProfile, ProfileLike, legal_profile, legal_profile_timeline
-from .validator import Alert, validate
+from .validator import Alert, NightWeek, night_report, validate
 
 
 class InputError(ValueError):
@@ -72,7 +72,7 @@ def parse_shift(o: dict, i: int) -> Shift:
     ctx = f"shifts[{i}]"
     return Shift(str(_need(o, "id", ctx)), str(o.get("name", o["id"])),
                  _minutes(_need(o, "start", ctx), ctx + ".start"), _minutes(_need(o, "end", ctx), ctx + ".end"),
-                 int(o.get("break_min", 0)))
+                 int(o.get("break_min", 0)), _minutes(o.get("break_start"), ctx + ".break_start"))
 
 
 def parse_demand(o: dict, i: int) -> Demand:
@@ -195,6 +195,11 @@ def alert_to_json(a: Alert) -> dict:
             "day": a.day.isoformat() if a.day else None, "message": a.message, "reference": a.reference}
 
 
+def night_to_json(nw: NightWeek) -> dict:
+    return {"employee_id": nw.employee_id, "week_start": nw.week_start.isoformat(), "clock_min": nw.clock_min,
+            "computed_min": nw.computed_min, "premium_min": nw.premium_min}
+
+
 # ---------- comandos ----------
 
 def _common(req: dict) -> dict:
@@ -224,7 +229,9 @@ def cmd_generate(req: dict) -> dict:
     )
     alerts = validate(sched, common["employees"], common["shifts"], profile, common["demands"],
                       common["daily_minimums"], history=common["history"])
-    return {"ok": True, "schedule": schedule_to_json(sched), "alerts": [alert_to_json(a) for a in alerts]}
+    night = night_report(sched, common["employees"], common["shifts"])
+    return {"ok": True, "schedule": schedule_to_json(sched), "alerts": [alert_to_json(a) for a in alerts],
+            "night_work": [night_to_json(n) for n in night]}
 
 
 def cmd_validate(req: dict) -> dict:
@@ -234,7 +241,8 @@ def cmd_validate(req: dict) -> dict:
     alerts = validate(sched, common["employees"], common["shifts"], profile, common["demands"],
                       common["daily_minimums"], workdays=parse_workdays(req.get("workdays"), "workdays"),
                       history=common["history"])
-    return {"ok": True, "alerts": [alert_to_json(a) for a in alerts]}
+    night = night_report(sched, common["employees"], common["shifts"], parse_workdays(req.get("workdays"), "workdays"))
+    return {"ok": True, "alerts": [alert_to_json(a) for a in alerts], "night_work": [night_to_json(n) for n in night]}
 
 
 COMMANDS = {"generate": cmd_generate, "validate": cmd_validate}
