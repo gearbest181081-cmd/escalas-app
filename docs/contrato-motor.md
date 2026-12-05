@@ -38,24 +38,49 @@ No Windows empacotado: `motor.exe generate|validate` (ver `engine/build_sidecar.
   "start": "2026-12-14", "days": 7,
   "cells": [{"employee_id": "p0", "date": "2026-12-14", "shift_id": "expediente:p0"}],
   "workdays": {"p0": {"entry": 420, "lunch_start": 660, "lunch_min": 90, "work_min": 504, "exit": 1014}},
+  "day_workdays": [{"employee_id": "p0", "date": "2026-12-15", "entry": 600, "lunch_start": 840, "lunch_min": 90, "work_min": 504, "exit": 1194}],
   "overtime_min": [],
   "status": "ótima", "status_reason": "..."
 }
 ```
 
 - `shift_id` `null` = folga; qualquer valor não vazio = trabalha (com `workdays[employee_id]` quando há expediente flexível).
+- `day_workdays`: expediente diferente **só naquele dia** (vem de uma trava com horário). Nesse dia vale no lugar de `workdays[employee_id]`: horas, descanso de 11 h (saída real de um dia até a entrada real do outro) e os alertas L01/L02/L03/J02 usam esse horário. Sai vazio (`[]`) quando não há.
 - `status`: `"ótima"` (provada), `"boa"` (dentro das regras, sem prova de ótimo), `"parcial"` (usada solução de etapa anterior) ou `"sem solução"`; `""` = escala manual. `status_reason` explica em português, inclusive faltas de mínimo diário/cobertura.
-- Na entrada (`history`, `schedule`) só `start`, `days` e `cells` são obrigatórios; `workdays` é opcional.
+- Na entrada (`history`, `schedule`) só `start`, `days` e `cells` são obrigatórios; `workdays` e `day_workdays` são opcionais.
 
 ## `generate`
 
-Pedido: campos comuns mais `start`, `days` (obrigatórios), `seed` (0), `time_limit_s` (10), `weekly_hours` (sobrescreve a jornada semanal do perfil), `workdays` (`id -> {entry, lunch_start, lunch_min, work_min}`; se ausente o motor resolve), `workday_options` (ex.: `{"work_days_per_week": 6, "day_min": 720}`).
+Pedido: campos comuns mais `start`, `days` (obrigatórios), `seed` (0), `time_limit_s` (10), `weekly_hours` (sobrescreve a jornada semanal do perfil), `workdays` (`id -> {entry, lunch_start, lunch_min, work_min}`; se ausente o motor resolve), `workday_options` (ex.: `{"work_days_per_week": 6, "day_min": 720}`), `locks` (travas, abaixo).
 
-Resposta: `{"ok": true, "schedule": Schedule, "alerts": [Alert]}`. Os alertas são do validador sobre a escala gerada. Mesma entrada e mesmo `seed` dão a mesma escala.
+Resposta: `{"ok": true, "schedule": Schedule, "alerts": [Alert]}`. Os alertas são do validador sobre a escala gerada. Mesma entrada e mesmo `seed` dão a mesma escala, em qualquer máquina (o número de fios da busca é fixo).
+
+`time_limit_s` é o tempo **máximo** (em unidades determinísticas do solver, perto de 1–1,5 s cada). O motor costuma terminar antes: com 20 pessoas 5x2, 28 dias e mínimo diário, ~3,5–4 s numa máquina de 4 núcleos com `time_limit_s` 10 (antes ~15 s; ~30 s no computador do cliente).
+
+### `locks` (travas por pessoa e dia)
+
+```json
+"locks": [
+  {"employee_id": "p0", "date": "2026-12-15", "type": "work", "entry": "10:00", "lunch_min": 90},
+  {"employee_id": "p1", "date": "2026-12-15", "type": "off"},
+  {"employee_id": "p2", "date": "2026-12-16", "type": "work", "shift_id": "M"}
+]
+```
+
+| Campo | Notas |
+|---|---|
+| `employee_id`, `date`, `type` | obrigatórios. `type`: `"work"` (trabalha nesse dia) ou `"off"` (folga nesse dia) |
+| `entry`, `lunch_start`, `lunch_min` | só em `"work"`, opcionais: expediente **só nesse dia** (minutos ou `"HH:MM"`). O que faltar vem do expediente-base da pessoa; sem `lunch_start`, o almoço anda junto com a entrada. Os minutos de trabalho do dia não mudam. Só para quem trabalha com expediente flexível |
+| `shift_id` | só em `"work"`, opcional: turno do dia, para quem trabalha em turnos |
+
+- As travas são **regras duras dentro do gerador**: o mínimo por dia, as folgas da semana, as horas e o descanso de 11 h são calculados já com elas (antes o app aplicava as travas depois de gerar e o mínimo não era recalculado). Valem mais que o ciclo fixo (6x2, 12x36).
+- Trava impossível (ex.: 7 dias de trabalho seguidos no 5x2, descanso de 11 h entre dois horários travados, trabalho em dia de `unavailable`): só ela fica de fora, a escala sai com `status` `"parcial"` e `status_reason` diz quais travas (pessoa, dia). **Nunca é erro.**
+- Erro de entrada (`entrada_invalida`): `type` desconhecido, pessoa que não está em `employees`, duas travas para a mesma pessoa e dia, horário/turno em trava de folga. Trava com horário para quem trabalha em turnos = `erro_do_motor` (use `shift_id`).
+- Datas fora do período são ignoradas.
 
 ## `validate`
 
-Pedido: campos comuns mais `schedule` (obrigatório) e `workdays` opcional (somam-se aos de `schedule.workdays`).
+Pedido: campos comuns mais `schedule` (obrigatório, pode trazer `day_workdays`) e `workdays` opcional (somam-se aos de `schedule.workdays`).
 
 Resposta: `{"ok": true, "alerts": [Alert]}`.
 
@@ -69,4 +94,4 @@ Resposta: `{"ok": true, "alerts": [Alert]}`.
 
 ## Limitações conhecidas
 
-O motor não recebe horário diferente por dia da mesma pessoa; travas de "trabalha com este horário" do app são aplicadas pelo app sobre a escala gerada, e a validação usa o expediente-base da pessoa.
+Horário diferente por dia só existe via trava (`locks`) ou `day_workdays`; no gerador, os minutos de trabalho do dia travado são sempre os do expediente-base. A curva de almoço (`resolve_workdays`) é calculada com o expediente-base, sem olhar os horários travados.

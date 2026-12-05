@@ -27,7 +27,14 @@ Regras duras (nunca violadas para quem tem escala semanal flexível, como 5x2):
   folga semanal vira média mensal: em cada mês civil coberto pelo período, folgas >=
   ``rest_days_needed_in_month`` proporcional ao trecho conhecido do mês (o limite de dias seguidos
   continua valendo);
-- teto de dias do estilo por semana (ex.: 5 no 5x2), descontando os dias trabalhados no histórico.
+- teto de dias do estilo por semana (ex.: 5 no 5x2), descontando os dias trabalhados no histórico;
+- travas (``locks``, ver ``models.Lock``): "work" = trabalha no dia (com ``shift_id``, nesse turno; com
+  ``entry``/``lunch_start``/``lunch_min``, com esse expediente só naquele dia), "off" = folga no dia. Valem
+  mais que o ciclo fixo e entram nas contas do mínimo diário, das folgas da semana, das horas e do
+  descanso entre jornadas (com o horário real de cada dia). Se a lei, o estilo, um afastamento ou outra
+  trava impedir alguma, só essa trava fica de fora (nível mais alto do objetivo, então só quebra quando é
+  impossível): ``status`` "parcial" e ``status_reason`` diz quais. Nunca vira erro. Trava com horário para
+  quem trabalha em turnos (sem expediente) é ``ValueError``: use ``shift_id``.
 
 Estilos de escala (``patterns.py``):
 - ciclo fixo (6x2, 12x36, personalizado): os dias de trabalho e folga seguem o ciclo com
@@ -40,6 +47,7 @@ Estilos de escala (``patterns.py``):
 - semanal flexível (5x2): o solver escolhe os dias, com no máximo ``max_work_days_week`` por semana.
 
 Objetivo (pesos lexicográficos, nesta ordem):
+00. travas cumpridas (ver acima);
 0. mínimo de pessoas por dia (``daily_minimums``, qualquer turno; ``role`` None = todos os cargos):
    primeiro a falta total (pessoas-dia), depois a maior falta num único dia, para que, quando a
    equipe não basta, o déficit fique espalhado (ex.: 6 pessoas 5x2 com mínimo 5 = dias de 4 e de 5,
@@ -67,7 +75,9 @@ sintético por pessoa (``Shift.from_workday``, id ``workday_shift_id(employee.id
 - as horas semanais somam o ``work_min`` real de cada dia (42 h em 5 dias de 504 min = 2520 min, dentro
   do teto; nada de 8 h fixas);
 - o descanso entre jornadas usa a saída de um dia e a entrada do outro;
-- as células da escala trazem o id sintético e ``Schedule.workdays`` guarda os expedientes.
+- as células da escala trazem o id sintético e ``Schedule.workdays`` guarda os expedientes;
+- trava com horário: naquele dia o turno sintético usa o expediente da trava (horas e descanso entre
+  jornadas com a entrada e a saída reais do dia) e ``Schedule.day_workdays[(id, data)]`` o guarda.
 Com ``workdays`` None, ``resolve_workdays`` é chamado automaticamente: para todas as pessoas quando
 ``shifts`` está vazio, senão só para quem tem ``entry``/``lunch_start``/``lunch_min`` preenchido (as
 outras continuam nos turnos). ``weekly_hours`` sobrescreve ``profile.weekly_hours`` (teto semanal e
@@ -77,9 +87,13 @@ Sem expediente flexível, o modelo é exatamente o de antes (mesmas variáveis, 
 Horas extras: esta versão NÃO cria hora extra (``Schedule.overtime_min`` sai vazio).
 ``allow_overtime=True`` fica para a próxima versão e hoje levanta ``NotImplementedError``.
 
-Etapas e status: com ``daily_minimums`` a etapa 1 otimiza só a lei dos ciclos fixos e o mínimo diário
-(até metade do tempo); o resultado vira teto e dica para a etapa 2, que otimiza o objetivo completo no
-tempo restante. Se a soma ponderada dos níveis passar de ``SAFE_OBJECTIVE_BOUND`` (2^53; lojas grandes),
+Etapas e status: com ``daily_minimums`` a etapa 1 otimiza só as travas, a lei dos ciclos fixos e o mínimo
+diário (até metade do tempo); o resultado vira teto e dica (todas as variáveis, então a dica é completa)
+para a etapa 2, que otimiza o objetivo completo no tempo restante. Em problema grande (mais de
+``LNS_FREE_CELLS`` pares pessoa-dia livres) a etapa 2 vira três: até a justiça, + equilíbrio de turnos,
++ folgas emendadas; a última começa com uma busca curta (``LNS_FIRST_MIN``) e segue com busca local em
+paralelo (``_lns``), que para sozinha quando não melhora mais; perto do limite inferior, uma busca completa
+curta tenta provar o ótimo. Se a soma ponderada dos níveis passar de ``SAFE_OBJECTIVE_BOUND`` (2^53; lojas grandes),
 os níveis são quebrados em mais etapas (cada uma fixa o valor achado e passa para a seguinte), em vez de
 pesos que estouram o inteiro do CP-SAT. Se uma etapa não achar solução no tempo, fica a solução da etapa
 anterior; se nenhuma achar, há uma última tentativa só com lei, mínimo diário e cobertura. A escala nunca
@@ -89,23 +103,35 @@ das regras, sem prova de ótimo), "parcial" (usada a solução de uma etapa ante
 tratados, ajustes finos não) ou "sem solução" (nada achado; só os ciclos fixos são preenchidos), e
 ``Schedule.status_reason`` explica em português, incluindo faltas de mínimo diário/cobertura.
 
-Determinismo: o solver roda com ``random_seed=seed``, um único fio de busca e limite de tempo
-determinístico (``max_deterministic_time = time_limit_s``; na prática perto de 1–1,5 s de relógio
-por unidade), então o mesmo seed e as mesmas entradas dão a mesma escala independentemente da
-velocidade da máquina. Há uma trava de relógio de 3 × ``time_limit_s``; se uma máquina muito lenta
-bater nela, o determinismo deixa de ser garantido. Busca paralela foi descartada porque, com limite
-de tempo, ela não é reprodutível (e o modo intercalado gastava ~3× o tempo pela mesma qualidade).
+Determinismo: cada chamada ao solver roda com ``random_seed=seed``, um único fio de busca e limite de
+tempo determinístico (``max_deterministic_time``; na prática perto de 1–1,5 s de relógio por unidade),
+então o mesmo seed e as mesmas entradas dão a mesma escala independentemente da velocidade da máquina.
+``time_limit_s`` é o orçamento total em unidades determinísticas; a busca local conta o tempo
+determinístico de cada sub-problema + ``LNS_OVERHEAD``. Há uma trava de relógio (3 × o limite da chamada;
+2 s nos sub-problemas); se uma máquina muito lenta bater nela, o determinismo deixa de ser garantido.
+Paralelismo: só na busca local, com ``LNS_THREADS`` fios FIXOS (não depende do número de núcleos), cada um
+resolvendo um sub-problema de um fio, e a escolha da rodada é feita em ordem fixa; por isso o resultado é
+o mesmo em 1 ou 8 núcleos (só o relógio muda). A busca paralela do próprio CP-SAT (``num_workers`` > 1) e o
+modo intercalado foram descartados: o primeiro não é reprodutível com limite de tempo, o segundo variava
+muito de qualidade conforme o seed.
+
+Desempenho (20 pessoas 5x2, 28 dias, mínimo 14 por dia, ``time_limit_s`` 10, máquina de testes com 4
+núcleos): antes ~15 s (~30 s no computador do cliente), status "boa"; agora ~3,5-4 s, mesmo status, mesmo
+mínimo por dia e folgas emendadas melhores (objetivo da última etapa 100 -> 86).
 """
 from __future__ import annotations
 
+import random
 from calendar import monthrange
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 from ortools.sat.python import cp_model
 
 from dataclasses import replace
 
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay, past_days, workday_shift_id
+from .models import (LOCK_OFF, LOCK_WORK, DailyMinimum, Demand, Employee, Lock, Schedule, Shift, WorkDay, hhmm,
+                     past_days, workday_shift_id)
 from .patterns import PATTERNS, cycle_for, works_on
 from .rules import LegalProfile, ProfileLike, profile_on, rest_days_needed_in_month
 from .staffing import daily_role_keys, required_daily
@@ -184,6 +210,99 @@ def _partition(levels: list[tuple[str, list, int]]) -> list[list[tuple[str, list
     return groups
 
 
+# Busca local (LNS) para problemas grandes. Uma busca de um fio do CP-SAT melhora a escala devagar (passos de
+# 1 no objetivo, cada um com nova prova); aqui, depois da primeira solução da etapa, rodadas de
+# ``LNS_THREADS`` sub-problemas em paralelo: cada um solta um pedaço da escala (algumas pessoas no
+# período todo, alguns dias da equipe toda, ou um bloco pessoas x dias), fixa o resto na melhor solução
+# e resolve de novo em um fio com limite determinístico. A melhor resposta da rodada (empate: a primeira)
+# vira a solução corrente. Os sorteios usam ``random.Random(seed)`` e o número de fios é fixo (não depende
+# da máquina), então o resultado é reprodutível. Para quando: o objetivo chega ao limite inferior provado
+# (vira "ótima"), ``LNS_STALL_ROUNDS`` rodadas seguidas sem melhora, ou o tempo da etapa acaba (cada
+# sub-problema custa o tempo determinístico usado + ``LNS_OVERHEAD``).
+LNS_THREADS = 4
+LNS_FREE_CELLS = 90  # tamanho alvo (pessoas x dias soltos) de cada sub-problema
+LNS_SUB_LIMIT = 0.05
+LNS_OVERHEAD = 0.02
+LNS_STALL_ROUNDS = 4
+LNS_FIRST_MIN, LNS_FIRST_SHARE = 0.3, 0.03  # tempo da primeira solução da etapa: max(0,3; 3% da etapa)
+LNS_MAX_SHARE = 0.3  # a busca local usa no máximo 30% de ``time_limit_s``
+LNS_POLISH_GAP, LNS_POLISH_SHARE = 10, 0.1  # a até 10 do limite inferior: busca completa com 10% do tempo
+
+
+def _lns(m: cp_model.CpModel, cells: dict[tuple[int, int], list], start_values: list[int], start_obj: int,
+         lower: int, budget: float, seed: int, snapshot) -> tuple[dict | None, float, bool]:
+    """Melhora a solução ``start_values`` (valor de cada variável, pelo índice) do objetivo atual de ``m``.
+
+    Devolve (snapshot da melhor solução ou None se não melhorou, tempo determinístico gasto, provou ótimo?).
+    """
+    if start_obj <= lower:
+        return None, 0.0, True
+    people = sorted({ei for ei, _ in cells})
+    day_ids = sorted({di for _, di in cells})
+    n, days = len(people), len(day_ids)
+    grow = 1.0  # cresce a cada rodada sem melhora (sub-problemas maiores escapam de ótimos locais)
+    rng = random.Random(seed)
+    clones = [m.clone() for _ in range(LNS_THREADS)]
+    keys = sorted(cells)
+    clone_cells = [[(key, [c.get_bool_var_from_proto_index(v.Index()) for v in cells[key]]) for key in keys]
+                   for c in clones]
+
+    def draw(kind: int):
+        p_size = max(1, min(n, round(LNS_FREE_CELLS * grow / days)))
+        w_size = max(1, min(days, round(LNS_FREE_CELLS * grow / n)))
+        if kind == 0:
+            who = set(rng.sample(people, p_size))
+            return lambda ei, di: ei in who
+        if kind == 1:
+            d0 = rng.randrange(days - w_size + 1)
+            lo, hi = day_ids[d0], day_ids[d0 + w_size - 1]
+            return lambda ei, di: lo <= di <= hi
+        who = set(rng.sample(people, min(n, 2 * p_size)))
+        span = min(days, 2 * w_size)
+        d0 = rng.randrange(days - span + 1)
+        lo, hi = day_ids[d0], day_ids[d0 + span - 1]
+        return lambda ei, di: ei in who and lo <= di <= hi
+
+    def solve(j: int, free, values: list[int]):
+        c = clones[j]
+        c.ClearHints()
+        for (ei, di), vs in clone_cells[j]:
+            if not free(ei, di):
+                for v in vs:
+                    c.AddHint(v, values[v.Index()])
+        sub = _new_solver(LNS_SUB_LIMIT * grow, seed)
+        sub.parameters.fix_variables_to_their_hinted_value = True
+        if sub.parameters.max_deterministic_time > 0:  # trava de relógio folgada: o limite é o determinístico
+            sub.parameters.max_time_in_seconds = max(sub.parameters.max_time_in_seconds, 2.0)
+        status = sub.Solve(c)
+        return status, sub
+
+    cur, cur_obj, best = start_values, start_obj, None
+    spent, stall, rnd = 0.0, 0, 0
+    with ThreadPoolExecutor(max_workers=LNS_THREADS) as pool:
+        while spent < budget and stall < LNS_STALL_ROUNDS and cur_obj > lower:
+            frees = [draw((rnd * LNS_THREADS + j) % 3) for j in range(LNS_THREADS)]
+            results = list(pool.map(lambda j: solve(j, frees[j], cur), range(LNS_THREADS)))
+            rnd += 1
+            pick = None
+            for status, sub in results:
+                spent += sub.ResponseProto().deterministic_time + LNS_OVERHEAD
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    obj = int(round(sub.ObjectiveValue()))
+                    if obj <= cur_obj and (pick is None or obj < pick[0]):
+                        pick = (obj, sub)
+            if pick is None or pick[0] == cur_obj:
+                stall += 1
+                grow = min(grow * 1.5, max(1.0, len(cells) / LNS_FREE_CELLS))
+            else:
+                stall = 0
+            if pick is None:
+                continue
+            best = snapshot(pick[1])
+            cur, cur_obj = best["values"], pick[0]
+    return best, spent, cur_obj <= lower
+
+
 def generate(
     start: date,
     days: int,
@@ -199,6 +318,7 @@ def generate(
     weekly_hours: float | None = None,
     workday_options: dict | None = None,
     history: Schedule | None = None,
+    locks: list[Lock] | None = None,
 ) -> Schedule:
     """Gera uma escala. Ver o docstring do módulo para regras, prioridades e limitações."""
     if allow_overtime:
@@ -252,6 +372,42 @@ def generate(
     for emp in employees:
         if emp.preferred_shift is not None and emp.preferred_shift not in shifts:
             raise ValueError(f"Turno preferido {emp.preferred_shift!r} de {emp.name} não existe.")
+
+    # travas: (pessoa, dia) -> Lock; com horário, o expediente daquele dia vira um turno próprio
+    index_of = {emp.id: ei for ei, emp in enumerate(employees)}
+    lock_at: dict[tuple[int, int], Lock] = {}
+    day_shift: dict[tuple[int, int], Shift] = {}
+    day_wd: dict[tuple[int, int], WorkDay] = {}
+    for lk in locks or []:
+        if lk.employee_id not in index_of:
+            raise ValueError(f"Trava para a pessoa {lk.employee_id!r}, que não está na equipe.")
+        if lk.kind not in (LOCK_WORK, LOCK_OFF):
+            raise ValueError(f"Trava de tipo {lk.kind!r} (use {LOCK_WORK!r} ou {LOCK_OFF!r}).")
+        di = (lk.day - start).days
+        if not 0 <= di < days:
+            continue
+        ei = index_of[lk.employee_id]
+        if (ei, di) in lock_at and lock_at[ei, di] != lk:
+            raise ValueError(f"Duas travas diferentes para {employees[ei].name} em {lk.day:%d/%m}.")
+        lock_at[ei, di] = lk
+        if lk.kind == LOCK_WORK and lk.has_times:
+            base = workdays.get(lk.employee_id) if workdays else None
+            if base is None:
+                raise ValueError(
+                    f"A trava de {employees[ei].name} em {lk.day:%d/%m} tem horário, mas a pessoa trabalha em "
+                    "turnos; use shift_id para fixar o turno do dia.")
+            wd_day = lk.workday(base)
+            if wd_day != base:
+                sid = workday_shift_id(lk.employee_id)
+                day_wd[ei, di] = wd_day
+                day_shift[ei, di] = Shift.from_workday(wd_day, sid, f"Expediente de {employees[ei].name}")
+
+    def shift_at(ei: int, di: int, s: str) -> Shift:
+        """Turno ``s`` da pessoa no dia (o expediente do dia, se uma trava mudou o horário)."""
+        if s in synthetic and (ei, di) in day_shift:
+            return day_shift[ei, di]
+        return shifts[s]
+
     m = cp_model.CpModel()
 
     x: dict[tuple[int, int, str], cp_model.IntVar] = {}
@@ -259,6 +415,7 @@ def generate(
     fixed: dict[int, bool] = {}
     allowed_of: dict[int, list[str]] = {}
     past: dict[int, dict[date, Shift | bool | None]] = {}
+    lock_items: list[tuple[object, int, int, Lock]] = []  # (quebrou?, pessoa, dia, trava); quebrou? = var ou 1
 
     for ei, emp in enumerate(employees):
         cycle = cycle_for(emp.pattern, emp.custom_cycle)
@@ -278,8 +435,31 @@ def generate(
             w = m.NewBoolVar(f"w_{ei}_{di}")
             m.Add(sum(vs) == w)
             work[ei, di] = w
+            lk = lock_at.get((ei, di))
+            brk = m.NewBoolVar(f"lk_{ei}_{di}") if lk is not None else None
             if cycle is not None:
-                m.Add(w == (1 if works_on(cycle, emp.cycle_offset, start, d) else 0))
+                ct = m.Add(w == (1 if works_on(cycle, emp.cycle_offset, start, d) else 0))
+                if brk is not None:
+                    ct.OnlyEnforceIf(brk)  # a trava vale mais que o ciclo (o ciclo só volta se ela quebrar)
+            if lk is None:
+                continue
+            # travas: regra dura enquanto der; se a lei ou outra trava impedir, ela "quebra" (nível mais alto
+            # do objetivo, então só quebra quando é impossível) e a escala sai como parcial
+            lock_items.append((brk, ei, di, lk))
+            if lk.kind == LOCK_OFF:
+                m.Add(w == 0).OnlyEnforceIf(brk.Not())
+            elif lk.shift_id is not None:
+                v = x.get((ei, di, lk.shift_id))
+                if v is None:  # turno que a pessoa não pode fazer
+                    m.Add(brk == 1)
+                else:
+                    m.Add(v == 1).OnlyEnforceIf(brk.Not())
+            else:
+                m.Add(w == 1).OnlyEnforceIf(brk.Not())
+        for di, d in enumerate(dates):  # trava "trabalha" em dia de férias/afastamento: não dá para cumprir
+            lk = lock_at.get((ei, di))
+            if lk is not None and lk.kind == LOCK_WORK and isinstance(work[ei, di], int):
+                lock_items.append((1, ei, di, lk))
 
     def xv(ei: int, di: int, s: str):
         return x.get((ei, di, s), 0)
@@ -314,8 +494,8 @@ def generate(
         for gap_days in (1, 2):
             for s1 in ids:
                 for s2 in ids:
-                    gap = gap_days * 1440 + shifts[s2].start - _abs_end(shifts[s1])
                     for di in range(days - gap_days):
+                        gap = gap_days * 1440 + shift_at(ei, di + gap_days, s2).start - _abs_end(shift_at(ei, di, s1))
                         if gap >= rest_of[di + gap_days]:
                             continue
                         a, b = x.get((ei, di, s1)), x.get((ei, di + gap_days, s2))
@@ -333,7 +513,7 @@ def generate(
                     continue
                 for s2 in ids:
                     v = x.get((ei, di, s2))
-                    if v is not None and gap_days * 1440 + shifts[s2].start - _abs_end(s1) < rest_of[di]:
+                    if v is not None and gap_days * 1440 + shift_at(ei, di, s2).start - _abs_end(s1) < rest_of[di]:
                         _forbid(ei, v)
 
         # horas semanais (todas as semanas, inclusive parciais, somando o período anterior)
@@ -343,11 +523,11 @@ def generate(
             before = [past[ei].get(monday + timedelta(days=k)) for k in range(7)
                       if monday + timedelta(days=k) < start]
             hist_min = sum(s.worked_min for s in before if isinstance(s, Shift))
-            minutes = sum(shifts[s].worked_min * xv(ei, di, s) for di in idx for s in allowed_of[ei])
+            minutes = sum(shift_at(ei, di, s).worked_min * xv(ei, di, s) for di in idx for s in allowed_of[ei])
             if isinstance(minutes, int):
                 continue
             if fixed[ei]:
-                top = sum(max(shifts[s].worked_min for s in allowed_of[ei]) for _ in idx) + hist_min
+                top = sum(max(shift_at(ei, di, s).worked_min for s in allowed_of[ei]) for di in idx) + hist_min
                 excess = m.NewIntVar(0, max(0, top - cap), "")
                 m.Add(minutes + hist_min - cap <= excess)
                 hard_pen.append((excess, max(0, top - cap)))
@@ -535,7 +715,9 @@ def generate(
                 continue
             _spread(counts, len(employees))
 
+    lock_vars = [b for b, *_ in lock_items if not isinstance(b, int)]
     levels: list[tuple[str, list, int]] = [
+        ("travas", lock_vars, len(lock_vars)),
         ("lei", [v for v, _ in hard_pen], sum(b for _, b in hard_pen)),
         ("mínimo diário", daily_short, daily_bound),
         ("maior falta diária", [v for v, _ in daily_max], sum(top for _, top in daily_max)),
@@ -547,22 +729,48 @@ def generate(
         ("equilíbrio de turnos", [v for v, _ in balance], sum(b for _, b in balance)),
         ("folgas emendadas", comfort, len(comfort)),
     ]
+    top_names = ("travas", "lei", "mínimo diário", "maior falta diária")
 
-    # Etapas: com mínimo diário, a etapa 1 otimiza só a lei dos ciclos fixos e o mínimo (até metade do
-    # tempo). Com o objetivo inteiro de uma vez a busca se perde nos níveis de baixo e não acha o
+    # Etapas: com mínimo diário, a etapa 1 otimiza só as travas, a lei dos ciclos fixos e o mínimo (até
+    # metade do tempo). Com o objetivo inteiro de uma vez a busca se perde nos níveis de baixo e não acha o
     # revezamento justo (ex.: 7 pessoas, mínimo 5, 4 semanas). Depois vem o objetivo completo; se a soma
     # ponderada passar de SAFE_OBJECTIVE_BOUND (lojas grandes), ele é quebrado em mais etapas.
     # Cada etapa resolvida vira teto (objetivo <= valor achado) e dica (hint) para a seguinte.
+    cells: dict[tuple[int, int], list] = {}  # variáveis de decisão de cada (pessoa, dia), para o LNS
+    for (ei, di, _s), v in x.items():
+        cells.setdefault((ei, di), []).append(v)
+    for (ei, di), w in work.items():
+        if not isinstance(w, int):
+            cells[ei, di].append(w)
+    big = len(cells) > LNS_FREE_CELLS  # problema grande: busca local (LNS) depois da primeira solução
     plan: list[tuple[list, bool]] = []  # (níveis, é etapa de preparo?)
     if daily_short:
-        plan += [(g, True) for g in _partition(levels[:3])]
-    plan += [(g, False) for g in _partition(levels)]
-    hint_vars = list(x.values()) + [w for w in work.values() if not isinstance(w, int)]
+        plan += [(g, True) for g in _partition(levels[:len(top_names)])]
+    if big:
+        # problema grande: até a justiça numa etapa, o equilíbrio de turnos em outra (a busca de um fio prova
+        # os dois rápido) e as folgas emendadas, que a busca local (LNS) melhora aos poucos, na última
+        plan += [(g, False) for g in _partition(levels[:-2])]
+        for upto in (len(levels) - 1, len(levels)):  # + equilíbrio de turnos; + folgas emendadas
+            if levels[upto - 1][1]:  # nível sem termos (ex.: equipe só de expediente) não ganha etapa própria
+                plan += [(g, False) for g in _partition(levels[:upto])][-1:]
+    else:
+        plan += [(g, False) for g in _partition(levels)]
+
+    all_vars = [m.get_int_var_from_proto_index(i) for i in range(len(m.Proto().variables))]
+
+    def snapshot(solver: cp_model.CpSolver) -> dict:
+        return {
+            "obj": int(round(solver.ObjectiveValue())),
+            "x": {key: solver.Value(v) for key, v in x.items()},
+            # todas as variáveis (também as auxiliares): a dica da etapa seguinte fica completa e viável
+            "values": list(solver.ResponseProto().solution),
+            "levels": {name: solver.Value(sum(terms)) for name, terms, _ in levels if terms},
+            "broken": [i for i, (b, *_r) in enumerate(lock_items) if isinstance(b, int) or solver.Value(b)],
+        }
 
     budget = float(time_limit_s)
     remaining = budget
-    best: dict[tuple[int, int, str], int] | None = None
-    best_values: dict[str, int] = {}
+    best: dict | None = None
     statuses: list[int] = []
     failed: tuple[int, list] | None = None  # (status, níveis) da etapa que não achou solução
     for k, (group, prep) in enumerate(plan):
@@ -572,33 +780,58 @@ def generate(
             limit = remaining / sum(1 for _, p in plan[k:] if not p)
         expr, _bound = _weighted(group)
         m.Minimize(expr)
-        solver = _new_solver(limit, seed)
+        lns = big and k == len(plan) - 1  # busca local só na última etapa (folgas emendadas) dos grandes
+        first = min(limit, max(LNS_FIRST_MIN, LNS_FIRST_SHARE * limit)) if lns else limit
+        solver = _new_solver(first, seed)
         status = solver.Solve(m)
+        used = solver.ResponseProto().deterministic_time
+        if status == cp_model.UNKNOWN and limit - used > 0.05:  # nada achado ainda: usa o resto da etapa
+            solver = _new_solver(limit - used, seed)
+            status = solver.Solve(m)
+            used += solver.ResponseProto().deterministic_time
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             failed = (status, group)
             break
+        sol = snapshot(solver)
+        if status == cp_model.FEASIBLE and lns and limit - used > 0:
+            lower = int(-(-solver.BestObjectiveBound() // 1))
+            lns_budget = min(limit - used, LNS_MAX_SHARE * budget)
+            improved, spent, proved = _lns(m, cells, sol["values"], sol["obj"], lower, lns_budget, seed, snapshot)
+            used += spent
+            sol = improved or sol
+            if proved:
+                status = cp_model.OPTIMAL
+            # perto do limite inferior: uma busca completa a partir da melhor solução costuma provar o ótimo
+            polish = min(limit - used, LNS_POLISH_SHARE * budget)
+            if not proved and sol["obj"] - lower <= LNS_POLISH_GAP and polish > 0.05:
+                m.ClearHints()
+                for v, val in zip(all_vars, sol["values"]):
+                    m.AddHint(v, val)
+                solver = _new_solver(polish, seed)
+                st2 = solver.Solve(m)
+                used += solver.ResponseProto().deterministic_time
+                if st2 in (cp_model.OPTIMAL, cp_model.FEASIBLE) and int(round(solver.ObjectiveValue())) <= sol["obj"]:
+                    sol = snapshot(solver)
+                    status = st2
         statuses.append(status)
-        best = {key: solver.Value(v) for key, v in x.items()}
-        best_values = {name: solver.Value(sum(terms)) for name, terms, _ in levels if terms}
-        used = solver.ResponseProto().deterministic_time
+        best = sol
         remaining = max(remaining - used, budget / 2) if prep else max(remaining - used, 0.0)
         if k + 1 < len(plan):
-            m.Add(expr <= int(round(solver.ObjectiveValue())))
+            m.Add(expr <= sol["obj"])
             m.ClearHints()
-            for v in hint_vars:
-                m.AddHint(v, solver.Value(v))
+            for v, val in zip(all_vars, sol["values"]):
+                m.AddHint(v, val)
 
     if best is None and failed is not None and failed[0] == cp_model.UNKNOWN:
-        # nada achado no tempo: última tentativa só com a lei, o mínimo diário e a cobertura
-        expr, _bound = _weighted(levels[:4])
+        # nada achado no tempo: última tentativa só com as travas, a lei, o mínimo diário e a cobertura
+        expr, _bound = _weighted(levels[:len(top_names) + 1])
         m.Minimize(expr)
         m.ClearHints()
         solver = _new_solver(max(1.0, budget / 2), seed)
         status = solver.Solve(m)
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             statuses.append(status)
-            best = {key: solver.Value(v) for key, v in x.items()}
-            best_values = {name: solver.Value(sum(terms)) for name, terms, _ in levels if terms}
+            best = snapshot(solver)
 
     schedule = Schedule(start, days, workdays=dict(workdays))
     for ei, emp in enumerate(employees):
@@ -606,7 +839,7 @@ def generate(
             chosen = None
             if best is not None:
                 for s in allowed_of[ei]:
-                    if best.get((ei, di, s)):
+                    if best["x"].get((ei, di, s)):
                         chosen = s
                         break
             elif fixed[ei] and not isinstance(work[ei, di], int):
@@ -615,7 +848,10 @@ def generate(
                 if works_on(cycle, emp.cycle_offset, start, d):
                     chosen = allowed_of[ei][0]
             schedule.cells[(emp.id, d)] = chosen
+            if chosen is not None and chosen in synthetic and (ei, di) in day_wd:
+                schedule.day_workdays[(emp.id, d)] = day_wd[ei, di]
 
+    best_values = best["levels"] if best else {}
     secs = f"{budget:g} s"
     if best is None:
         schedule.status = STATUS_NONE
@@ -630,7 +866,7 @@ def generate(
                 f"Nenhuma escala encontrada em {secs}. Aumente o tempo de geração ou gere por semana. "
                 "Só os ciclos fixos (6x2, 12x36...) foram preenchidos.")
     elif failed is not None:
-        skipped = [name for name, terms, _ in failed[1] if terms and name not in ("lei", "mínimo diário", "maior falta diária")]
+        skipped = [name for name, terms, _ in failed[1] if terms and name not in top_names]
         schedule.status = STATUS_PARTIAL
         schedule.status_reason = (
             f"O tempo ({secs}) acabou antes da etapa final; foi usada a escala da etapa anterior, que respeita "
@@ -645,6 +881,23 @@ def generate(
         schedule.status_reason = (
             f"Escala completa e dentro das regras, mas o tempo ({secs}) acabou antes de provar que é a "
             "melhor; gerar com mais tempo pode melhorar justiça e preferências.")
+    if best is not None and best["broken"]:
+        quebradas = [lock_items[i] for i in best["broken"]]
+        desc = []
+        for _b, ei, di, lk in quebradas[:6]:
+            what = "folga" if lk.kind == LOCK_OFF else "trabalha"
+            if lk.kind == LOCK_WORK and (ei, di) in day_wd:
+                what += f" às {hhmm(day_wd[ei, di].entry)}"
+            elif lk.kind == LOCK_WORK and lk.shift_id:
+                what += f" no turno {lk.shift_id}"
+            desc.append(f"{employees[ei].name} em {dates[di]:%d/%m} ({what})")
+        more = f" e mais {len(quebradas) - 6}" if len(quebradas) > 6 else ""
+        schedule.status = STATUS_PARTIAL
+        schedule.status_reason = (
+            f"Não deu para cumprir {len(quebradas)} trava(s) sem quebrar a lei, o estilo de escala ou um "
+            f"afastamento: {'; '.join(desc)}{more}. Essas travas ficaram de fora; o resto da escala segue as "
+            "outras travas. Revise essas travas (ex.: dias seguidos, folgas da semana, descanso de 11 h). "
+            + schedule.status_reason)
     notes = []
     if best_values.get("lei"):
         notes.append("há escalas de ciclo fixo que passam dos limites legais (veja os alertas)")

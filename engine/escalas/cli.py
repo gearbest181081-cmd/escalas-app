@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from .generator import generate
-from .models import DailyMinimum, Demand, Employee, Schedule, Shift, WorkDay
+from .models import LOCK_OFF, LOCK_WORK, DailyMinimum, Demand, Employee, Lock, Schedule, Shift, WorkDay
 from .rules import LegalProfile, ProfileLike, legal_profile, legal_profile_timeline
 from .validator import Alert, validate
 
@@ -99,12 +99,57 @@ def parse_workdays(o: dict | None, ctx: str) -> dict[str, WorkDay] | None:
     return {str(k): parse_workday(v, f"{ctx}.{k}") for k, v in o.items()}
 
 
+def parse_day_workdays(items: Any, ctx: str) -> dict[tuple[str, date], WorkDay]:
+    out = {}
+    for j, o in enumerate(items or ()):
+        c = f"{ctx}[{j}]"
+        out[(str(_need(o, "employee_id", c)), _date(_need(o, "date", c), c + ".date"))] = parse_workday(o, c)
+    return out
+
+
+_LOCK_TYPES = (LOCK_WORK, LOCK_OFF)
+
+
+def parse_lock(o: dict, i: int) -> Lock:
+    ctx = f"locks[{i}]"
+    kind = str(_need(o, "type", ctx))
+    if kind not in _LOCK_TYPES:
+        raise InputError(f"{ctx}.type inválido {kind!r} (use \"work\" ou \"off\").")
+    lunch_min = o.get("lunch_min")
+    if lunch_min is not None and (isinstance(lunch_min, bool) or not isinstance(lunch_min, int) or lunch_min < 0):
+        raise InputError(f"{ctx}.lunch_min inválido {lunch_min!r} (minutos, inteiro >= 0).")
+    lock = Lock(str(_need(o, "employee_id", ctx)), _date(_need(o, "date", ctx), ctx + ".date"), kind,
+                entry=_minutes(o.get("entry"), ctx + ".entry"),
+                lunch_start=_minutes(o.get("lunch_start"), ctx + ".lunch_start"),
+                lunch_min=lunch_min, shift_id=o.get("shift_id"))
+    if kind == LOCK_OFF and (lock.has_times or lock.shift_id):
+        raise InputError(f"{ctx}: trava de folga não leva horário nem turno.")
+    return lock
+
+
+def parse_locks(items: Any, employees: list[Employee]) -> list[Lock]:
+    ids = {e.id for e in employees}
+    locks, seen = [], {}
+    for i, o in enumerate(items or ()):
+        lk = parse_lock(o, i)
+        if lk.employee_id not in ids:
+            raise InputError(f"locks[{i}]: pessoa {lk.employee_id!r} não está em employees.")
+        key = (lk.employee_id, lk.day)
+        if key in seen:
+            raise InputError(f"locks[{i}]: já existe trava para {lk.employee_id!r} em {lk.day.isoformat()} "
+                             f"(locks[{seen[key]}]).")
+        seen[key] = i
+        locks.append(lk)
+    return locks
+
+
 def parse_schedule(o: dict, ctx: str = "schedule") -> Schedule:
     s = Schedule(_date(_need(o, "start", ctx), ctx + ".start"), int(_need(o, "days", ctx)))
     for j, c in enumerate(o.get("cells", ())):
         s.cells[(str(_need(c, "employee_id", f"{ctx}.cells[{j}]")), _date(_need(c, "date", f"{ctx}.cells[{j}]"), ctx))] = (
             c.get("shift_id") or None)
     s.workdays = parse_workdays(o.get("workdays"), ctx + ".workdays") or {}
+    s.day_workdays = parse_day_workdays(o.get("day_workdays"), ctx + ".day_workdays")
     s.status = str(o.get("status", ""))
     s.status_reason = str(o.get("status_reason", ""))
     return s
@@ -137,6 +182,9 @@ def schedule_to_json(s: Schedule) -> dict:
         "cells": [{"employee_id": e, "date": d.isoformat(), "shift_id": v} for (e, d), v in sorted(s.cells.items(), key=lambda kv: (kv[0][0], kv[0][1]))],
         "workdays": {k: {"entry": w.entry, "lunch_start": w.lunch_start, "lunch_min": w.lunch_min,
                          "work_min": w.work_min, "exit": w.exit} for k, w in s.workdays.items()},
+        "day_workdays": [{"employee_id": e, "date": d.isoformat(), "entry": w.entry, "lunch_start": w.lunch_start,
+                          "lunch_min": w.lunch_min, "work_min": w.work_min, "exit": w.exit}
+                         for (e, d), w in sorted(s.day_workdays.items())],
         "overtime_min": [{"employee_id": e, "date": d.isoformat(), "minutes": m} for (e, d), m in sorted(s.overtime_min.items())],
         "status": s.status, "status_reason": s.status_reason,
     }
@@ -172,6 +220,7 @@ def cmd_generate(req: dict) -> dict:
         time_limit_s=float(req.get("time_limit_s", 10)), seed=int(req.get("seed", 0)),
         daily_minimums=common["daily_minimums"], workdays=parse_workdays(req.get("workdays"), "workdays"),
         weekly_hours=req.get("weekly_hours"), workday_options=req.get("workday_options"), history=common["history"],
+        locks=parse_locks(req.get("locks"), common["employees"]),
     )
     alerts = validate(sched, common["employees"], common["shifts"], profile, common["demands"],
                       common["daily_minimums"], history=common["history"])

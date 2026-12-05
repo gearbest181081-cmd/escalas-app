@@ -2,7 +2,10 @@
 
 Expediente flexível: com ``workdays`` (ou ``schedule.workdays``) a pessoa que tem ``WorkDay`` trabalha
 nesse expediente em todo dia com célula não vazia; horas, descanso entre jornadas (D04) e os alertas
-L01/L02/L03/J02 usam a entrada, o almoço e a saída reais.
+L01/L02/L03/J02 usam a entrada, o almoço e a saída reais. Expediente de um dia só (trava com horário):
+``day_workdays`` (ou ``schedule.day_workdays``), ``(employee_id, data) -> WorkDay``, vale no lugar do
+expediente-base nesse dia (horas, D04 com a saída e a entrada reais de cada dia, e L01/L02/L03/J02 uma vez
+por horário diferente).
 
 Perfil legal: ``profile`` pode ser fixo ou uma função ``data -> perfil`` (ex.: ``legal_profile`` ou
 ``legal_profile_timeline(...)``). Regras semanais (J01, D01) usam o perfil da segunda-feira da semana;
@@ -112,6 +115,7 @@ def validate(
     daily_minimums: list[DailyMinimum] | None = None,
     workdays: dict[str, WorkDay] | None = None,
     history: Schedule | None = None,
+    day_workdays: dict[tuple[str, date], WorkDay] | None = None,
 ) -> list[Alert]:
     alerts: list[Alert] = []
     start = schedule.start
@@ -121,6 +125,7 @@ def validate(
     shifts = shifts or {}
     workdays = {**schedule.workdays, **(workdays or {})}
     wd_shift = {eid: Shift.from_workday(wd) for eid, wd in workdays.items()}
+    day_wds = {**schedule.day_workdays, **(day_workdays or {})}  # expediente só daquele dia (trava com horário)
     prof = lambda d: profile_on(profile, d)  # noqa: E731
     wprof = lambda d: week_profile(profile, d)  # noqa: E731
 
@@ -140,26 +145,37 @@ def validate(
             cell = schedule.shift_of(emp.id, d)
             if not cell:
                 return None
+            if (emp.id, d) in day_wds:
+                return Shift.from_workday(day_wds[emp.id, d])
             if emp.id in wd_shift:
                 return wd_shift[emp.id]
             return shifts.get(cell)
 
         days_worked = [d for d in period if worked(d)]
         first = days_worked[0] if days_worked else None
+        own_days = {d: wd for (eid, d), wd in day_wds.items() if eid == emp.id and d in days_worked}
         # T01: turno que não existe mais
         missing = {}
         if emp.id not in wd_shift:
             for d in days_worked:
                 cell = schedule.shift_of(emp.id, d)
-                if cell not in shifts and cell not in missing:
+                if d not in own_days and cell not in shifts and cell not in missing:
                     missing[cell] = d
         for cell, d in missing.items():
             alerts.append(Alert("T01", "aviso", emp.id, d,
                 f"{emp.name} está escalado no turno {cell!r}, que não existe mais (apagado ou renomeado) a "
                 f"partir de {d:%d/%m}. Escolha outro turno; até lá esses dias ficam sem horário nas contas.",
                 "Configuração do cliente"))
+        # L01, L02, L03, J02 do expediente de um dia só (uma vez por horário diferente do expediente-base)
+        seen_wd = {workdays.get(emp.id)}
+        for d, wd in sorted(own_days.items()):
+            if wd not in seen_wd:
+                seen_wd.add(wd)
+                alerts.extend(workday_alerts(emp, wd, prof(d), d))
         # L01, L02, L03, J02: expediente flexível (uma vez por pessoa, no primeiro dia trabalhado)
         if emp.id in workdays:
+            base_days = [d for d in days_worked if d not in own_days]
+            first = base_days[0] if base_days else first
             alerts.extend(workday_alerts(emp, workdays[emp.id], prof(first or start), first))
             seen_ot = set()
             for d in days_worked:  # hora extra lançada na escala
@@ -170,6 +186,8 @@ def validate(
         else:  # turnos fixos: uma vez por turno usado (e por valor de hora extra)
             seen = set()
             for d in days_worked:
+                if d in own_days:
+                    continue
                 cell = schedule.shift_of(emp.id, d)
                 sh = shifts.get(cell)
                 if sh is None:

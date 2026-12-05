@@ -163,6 +163,43 @@ class DailyMinimum:
     on: date | None = None
 
 
+LOCK_WORK, LOCK_OFF = "work", "off"
+
+
+@dataclass(frozen=True)
+class Lock:
+    """Trava de uma pessoa num dia, decidida por quem monta a escala; o gerador a trata como regra dura.
+
+    ``kind`` "work" = trabalha nesse dia; "off" = folga nesse dia. Numa trava "work":
+    - ``entry``/``lunch_start``/``lunch_min`` (minutos desde 00:00) mudam o expediente SÓ nesse dia (para
+      quem trabalha com expediente flexível). Os minutos de trabalho do dia continuam os do expediente-base;
+      sem ``lunch_start`` o almoço anda junto com a entrada; o que ficar em branco vem do expediente-base;
+    - ``shift_id`` (opcional, para quem trabalha em turnos) fixa o turno do dia.
+    """
+
+    employee_id: str
+    day: date
+    kind: str
+    entry: int | None = None
+    lunch_start: int | None = None
+    lunch_min: int | None = None
+    shift_id: str | None = None
+
+    @property
+    def has_times(self) -> bool:
+        return self.entry is not None or self.lunch_start is not None or self.lunch_min is not None
+
+    def workday(self, base: WorkDay) -> WorkDay:
+        """Expediente do dia travado a partir do expediente-base da pessoa."""
+        entry = base.entry if self.entry is None else self.entry
+        lunch_min = base.lunch_min if self.lunch_min is None else self.lunch_min
+        if self.lunch_start is not None:
+            lunch_start = self.lunch_start
+        else:
+            lunch_start = base.lunch_start + (entry - base.entry)
+        return WorkDay(entry, lunch_start, lunch_min, base.work_min)
+
+
 @dataclass
 class Schedule:
     start: date
@@ -172,12 +209,19 @@ class Schedule:
     # expediente de quem trabalha com expediente flexível; nas células dessas pessoas o valor é
     # ``workday_shift_id(employee_id)`` (ou qualquer valor não vazio = trabalha nesse expediente)
     workdays: dict[str, WorkDay] = field(default_factory=dict)
+    # expediente diferente só num dia (trava com horário): (employee_id, data) -> WorkDay; vale no lugar
+    # de ``workdays[employee_id]`` nesse dia
+    day_workdays: dict[tuple[str, date], WorkDay] = field(default_factory=dict)
     # resultado do gerador, para a tela: "ótima" | "boa" | "parcial" | "sem solução" ("" = escala manual)
     status: str = ""
     status_reason: str = ""
 
     def shift_of(self, employee_id: str, day: date) -> str | None:
         return self.cells.get((employee_id, day))
+
+    def workday_on(self, employee_id: str, day: date) -> WorkDay | None:
+        """Expediente da pessoa no dia (o do dia, se houver, senão o expediente-base; None = sem expediente)."""
+        return self.day_workdays.get((employee_id, day), self.workdays.get(employee_id))
 
 
 HISTORY_DAYS = 14  # quantos dias do período anterior são olhados
@@ -196,12 +240,12 @@ def past_days(history: Schedule | None, employee_id: str, start: date, shifts: d
         return out
     shifts = shifts or {}
     h_end = history.start + timedelta(days=history.days)
-    wd = history.workdays.get(employee_id)
     for k in range(1, lookback + 1):
         d = start - timedelta(days=k)
         if not history.start <= d < h_end:
             continue
         cell = history.shift_of(employee_id, d)
+        wd = history.workday_on(employee_id, d)
         if not cell:
             out[d] = None
         elif wd is not None:

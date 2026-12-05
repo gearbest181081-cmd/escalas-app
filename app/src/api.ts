@@ -19,11 +19,15 @@ const invoke = (cmd: string, args: Record<string, unknown>): Promise<unknown> =>
 
 // ---- JSON do motor (docs/contrato-motor.md) ----
 interface MotorWorkday { entry: number; lunch_start: number; lunch_min: number; work_min: number }
+interface MotorDayWorkday extends MotorWorkday { employee_id: string; date: string }
+interface MotorLock { employee_id: string; date: string; type: 'work' | 'off'; entry?: number; lunch_start?: number; lunch_min?: number }
 interface MotorSchedule {
   start: string
   days: number
   cells: { employee_id: string; date: string; shift_id: string | null }[]
   workdays: Record<string, MotorWorkday>
+  /** expediente diferente só num dia (trava com horário) */
+  day_workdays?: MotorDayWorkday[]
   status: string
   status_reason: string
 }
@@ -55,34 +59,45 @@ async function gerarPeloMotor(params: ParamsEscala): Promise<Escala> {
     const e = lerHora(p.entrada)
     const ls = lerHora(p.almocoIni)
     const lm = num(p.almocoMin)
-    const unavailable = DIAS_ISO.filter((_, d) => travas[chave(i, d)]?.tipo === 'folga')
     return {
-      id: idPessoa(i), name: p.nome.trim(), role: 'equipe', pattern: estilo, unavailable,
+      id: idPessoa(i), name: p.nome.trim(), role: 'equipe', pattern: estilo,
       ...(e !== null ? { entry: e } : {}), ...(ls !== null ? { lunch_start: ls } : {}), ...(lm !== undefined ? { lunch_min: lm } : {}),
     }
   })
+  // travas vão para o motor, que as trata como regra dura: o mínimo por dia e as folgas são recalculados
+  // com elas, e o descanso de 11 h usa o horário travado de cada dia
+  const locks: MotorLock[] = []
+  pessoas.forEach((_, i) => DIAS_ISO.forEach((date, d) => {
+    const t = travas[chave(i, d)]
+    if (!t) return
+    if (t.tipo === 'folga') { locks.push({ employee_id: idPessoa(i), date, type: 'off' }); return }
+    const e = lerHora(t.entrada)
+    const ls = lerHora(t.almocoIni)
+    const lm = num(t.almocoMin)
+    locks.push({
+      employee_id: idPessoa(i), date, type: 'work',
+      ...(e !== null ? { entry: e } : {}), ...(ls !== null ? { lunch_start: ls } : {}), ...(lm !== undefined ? { lunch_min: lm } : {}),
+    })
+  }))
   const workday_options = estilo === '12x36' ? { day_min: 720 } : { work_days_per_week: estilo === '6x2' ? 6 : 5 }
   const r = await chamar('gerar_escala', {
-    start: DIAS_ISO[0], days: 7, seed: semente, time_limit_s: 5, employees,
+    start: DIAS_ISO[0], days: 7, seed: semente, time_limit_s: 5, employees, locks,
     daily_minimums: [{ minimum: minimo }], workday_options,
     profile: perfilMotor(semanal, false),
   })
   const s = r.schedule!
   const trabalha = new Set(s.cells.filter((c) => c.shift_id).map((c) => c.employee_id + '|' + c.date))
+  const doDia = new Map((s.day_workdays ?? []).map((w) => [w.employee_id + '|' + w.date, w]))
   const pessoasEscala: PessoaEscala[] = pessoas.map((p: PessoaCfg, i) => {
     const wd = s.workdays[idPessoa(i)]
     const ef = horarioEfetivo(p, i, estilo)
     const horario = wd ? { entrada: wd.entry, almocoIni: wd.lunch_start, almocoMin: wd.lunch_min } : { entrada: ef.entrada, almocoIni: ef.almocoIni, almocoMin: ef.almocoMin }
     const celulas: Celula[] = DIAS_ISO.map((dia, d) => {
-      const t = travas[chave(i, d)]
-      if (t?.tipo === 'folga') return { trabalha: false, ...horario, travada: true }
-      if (t?.tipo === 'trabalha') {
-        // o motor não aceita horário diferente por dia: a trava é aplicada sobre a escala gerada
-        const e = lerHora(t.entrada)
-        const ls = lerHora(t.almocoIni)
-        return { trabalha: true, entrada: e ?? horario.entrada, almocoIni: ls ?? horario.almocoIni, almocoMin: num(t.almocoMin) ?? horario.almocoMin, travada: true }
-      }
-      return { trabalha: trabalha.has(idPessoa(i) + '|' + dia), ...horario, travada: false }
+      // a escala já vem do motor com as travas (uma trava impossível fica de fora e o status diz qual)
+      const k = idPessoa(i) + '|' + dia
+      const w = doDia.get(k)
+      const h = w ? { entrada: w.entry, almocoIni: w.lunch_start, almocoMin: w.lunch_min } : horario
+      return { trabalha: trabalha.has(k), ...h, travada: !!travas[chave(i, d)] }
     })
     return { nome: p.nome.trim(), automatico: p.entrada === '' && p.almocoIni === '' && p.almocoMin === '', horario, celulas }
   })
@@ -130,8 +145,13 @@ async function validarPeloMotor(e: Escala, legal: PerfilLegal): Promise<Alerta[]
   const workdays = Object.fromEntries(e.pessoas.map((p, i) => [idPessoa(i), {
     entry: p.horario.entrada, lunch_start: p.horario.almocoIni, lunch_min: p.horario.almocoMin, work_min: e.duracaoDia,
   }]))
+  // horário diferente num dia (trava ou ajuste na tela): o validador confere aquele dia com o horário real
+  const day_workdays = e.pessoas.flatMap((p, i) => p.celulas.flatMap((c, d) =>
+    c.trabalha && (c.entrada !== p.horario.entrada || c.almocoIni !== p.horario.almocoIni || c.almocoMin !== p.horario.almocoMin)
+      ? [{ employee_id: idPessoa(i), date: DIAS_ISO[d], entry: c.entrada, lunch_start: c.almocoIni, lunch_min: c.almocoMin, work_min: e.duracaoDia }]
+      : []))
   const r = await chamar('validar', {
-    schedule: { start: DIAS_ISO[0], days: 7, cells, workdays },
+    schedule: { start: DIAS_ISO[0], days: 7, cells, workdays, day_workdays },
     employees: e.pessoas.map((p, i) => ({ id: idPessoa(i), name: p.nome, role: 'equipe', pattern: e.estilo })),
     daily_minimums: [{ minimum: e.minimo }],
     profile: perfilMotor(legal.semanal, legal.normaColetiva),
